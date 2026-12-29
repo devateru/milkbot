@@ -2,10 +2,11 @@ import asyncio
 import logging
 import os
 import subprocess
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from dataclasses import dataclass, field
+from io import BytesIO
+import time
 from urllib.parse import quote
 
 import discord
@@ -19,8 +20,10 @@ from youtube_live import (
     get_gameplaza_machine_statuses,
 )
 from song_search import search_chart, choose_chart
-from song_lookup import load_song_lookup
-from note_scoring import calculate_note_scores, NOTE_WEIGHTS, RANKS
+import maimai_db as db
+import maimai_image as art
+import maishift
+import maimai_ui
 from song_presentation import format_song_constants
 from song_filter import get_song_filters
 
@@ -45,34 +48,44 @@ intents = discord.Intents.default()
 client = discord.Client(intents=intents)
 tree = app_commands.CommandTree(client)
 _synced = False
-_update_dm_sent = False
 _song_lookup = None
 _song_lookup_task = None
 
 
-async def refresh_song_lookup() -> None:
+_index_lock = asyncio.Lock()
+
+
+async def refresh_song_lookup():
     global _song_lookup
-    try:
-        _song_lookup = await asyncio.to_thread(load_song_lookup)
-    except Exception:
-        logging.getLogger(__name__).exception("곡 검색 데이터를 불러오지 못했습니다.")
+    async with _index_lock:
+        index = await asyncio.to_thread(db.index)
+        if index:
+            _song_lookup = index
 
 
-async def keep_song_lookup_updated() -> None:
+async def keep_song_lookup_updated():
+    seen = None
+    interval = max(300, int(os.getenv("MAIMAI_REFRESH", 21600)))
     while not client.is_closed():
-        await asyncio.sleep(3600 if _song_lookup is not None else 60)
-        await refresh_song_lookup()
+        try:
+            with db.connect() as conn:
+                row = conn.execute("SELECT value FROM state WHERE key='updated'").fetchone()
+            stamp = float(row[0]) if row else 0
+            if time.time() - stamp >= interval:
+                await asyncio.to_thread(db.refresh)
+                with db.connect() as conn:
+                    stamp = float(conn.execute("SELECT value FROM state WHERE key='updated'").fetchone()[0])
+                await refresh_song_lookup()
+            elif seen != stamp:
+                await refresh_song_lookup()
+            seen = stamp
+        except Exception as e:
+            logging.warning("곡 갱신 실패 (%s), 기존 목록 유지", type(e).__name__)
+            await asyncio.sleep(240 if _song_lookup else 0)
+        await asyncio.sleep(60)
 
 
-# =========================================================
-# 랜덤선곡 표시 설정
-# =========================================================
-
-COVER_BASE_URL = (
-    "https://dp4p6x0xfi5o9.cloudfront.net/"
-    "maimai/img/cover/"
-)
-
+COVER_BASE_URL = art.COVER
 SONG_PAGE_BASE_URL = (
     "https://arcade-songs.zetaraku.dev/"
     "maimai/song/?id="
@@ -218,7 +231,7 @@ def format_chart(sheet: dict) -> str:
 
     return (
         f"{difficulty_name} "
-        f"{internal_level:.1f}"
+        f"{internal_level:.1f}" + ("?" if sheet.get("source")=="estimated" else "")
     )
 
 
@@ -269,7 +282,7 @@ def make_song_embed(
     song_link = (
         SONG_PAGE_BASE_URL
         + quote(
-            original_title,
+            chart.get("songId",original_title),
             safe=""
         )
     )
@@ -278,6 +291,11 @@ def make_song_embed(
     # 재킷
     # base URL + JSON imageName
     # -----------------------------------------------------
+
+    if p1_sheet.get("chartId"):
+        song_link = f"{maishift.BASE}/songs/{p1_sheet['chartId']}"
+    if p1_sheet.get('ko'):
+        song_artist += " · " + p1_sheet['ko']
 
     song_cover = (
         COVER_BASE_URL
@@ -335,11 +353,10 @@ def make_song_embed(
     # Embed
     # -----------------------------------------------------
 
+    if len(display_title)+len(song_type)>255:
+        display_title=display_title[:254-len(song_type)]+'…'
     embed = discord.Embed(
-        title=(
-            f"{display_title} "
-            f"{song_type}"
-        ),
+        title=f"{display_title} {song_type}",
         description=song_artist,
         url=song_link,
         color=embed_color,
@@ -356,6 +373,8 @@ def make_song_embed(
     )
 
     constants = format_song_constants(chart, p1_sheet['type'])
+    if p1_sheet.get("chartId"):
+        constants += "\n" + maishift.NOTICE
     if constants:
         embed.set_footer(text=constants)
     return embed
@@ -400,414 +419,228 @@ def get_selection_key(
 # 결과 버튼 View
 # =========================================================
 
-def make_note_score_embed(chart: dict, sheet: dict, player: str = "") -> discord.Embed:
-    stats = calculate_note_scores(sheet.get("noteCounts"))
-    title = get_display_title(chart['title'])
-    embed = discord.Embed(
-        title=f"{title[:240]} · 노트 배점",
-        description=(f"{player + ' · ' if player else ''}"
-                     f"[{'DX' if sheet['type'] == 'dx' else 'ST' if sheet['type'] == 'std' else sheet['type'].upper()}] "
-                     f"**{format_chart(sheet)}**\n{chart['artist']}"),
-        color=DIFFICULTY_INFO.get(sheet['difficulty'], {'color': 0x9E45E2})['color'],
-        url=SONG_PAGE_BASE_URL + quote(chart['title'], safe=""),
-    )
-    embed.set_thumbnail(url=COVER_BASE_URL + chart['imageName'])
-    counts = stats['counts']
-    embed.add_field(name=f"노트 수 · 총 {stats['total']:,}개",
-                    value=' · '.join(f"**{k.upper()}** {counts[k]:,}" for k in NOTE_WEIGHTS), inline=False)
-    tap_score = stats['per_note']['tap']
-    lines = [f"TAP / TOUCH = 1 TAP = {float(tap_score):.4f}%",
-             f"HOLD = 2 TAP = {float(stats['per_note']['hold']):.4f}%",
-             f"SLIDE = 3 TAP = {float(stats['per_note']['slide']):.4f}%"]
-    if counts['break']:
-        extra_taps = stats['break_bonus'] / tap_score
-        lines.append(f"BREAK = 5 + **{float(extra_taps):.2f}** TAP = **{float(stats['per_note']['break']):.4f}%**")
-    else:
-        lines.append('BREAK = 해당 없음')
-    embed.add_field(name="1개당 배점",
-                    value='\n'.join(lines), inline=False)
-    ranks = []
-    for rank, threshold in RANKS.items():
-        limit = stats['miss_limits'][rank]
-        allowance = f"TAP **{limit}개 이하**" if limit is not None else '도달 불가'
-        ranks.append(f"**{rank}** {float(threshold):g}% · {allowance}")
-    embed.add_field(name="랭크별 TAP MISS 허용 수",
-                    value='\n'.join(ranks), inline=False)
-    if counts['break']:
-        labels = {'critical_perfect': 'CRITICAL PERFECT', 'perfect_2550': 'PERFECT (±2F)',
-                  'perfect_2500': 'PERFECT (±3F)', 'great_2000': 'GREAT (±4F)',
-                  'great_1500': 'GREAT (±5F)', 'great_1250': 'GREAT (±6F)', 'good': 'GOOD (±9F)', 'miss': 'MISS'}
-        embed.add_field(name="BREAK · 판정 1개당 감소율 (보너스 포함)",
-                        value='\n'.join(f"{labels[k]}: −{float(loss):.4f}% = {float(loss / tap_score):.1f} TAP"
-                                        for k, loss in stats['break_losses'].items()), inline=False)
-    embed.set_footer(text="GREAT = -0.2TAP / GOOD = -0.5TAP / 1F = 16.67ms")
+def alias_embed(title, name, author, stamp):
+    embed = discord.Embed(title="곡 별명 등록", color=0x59DCC6)
+    for label, value in [
+        ("곡 제목", title),
+        ("등록 별명", discord.utils.escape_markdown(name)),
+        ("등록자", f"<@{author}>"),
+        ("등록 시각", datetime.fromtimestamp(stamp, ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M KST")),
+    ]:
+        embed.add_field(name=label, value=value, inline=False)
     return embed
 
 
+class AliasModal(discord.ui.Modal):
+    def __init__(self, song=None, alias_id=None):
+        super().__init__(title="별명 수정" if alias_id else "별명 추가", timeout=300)
+        self.song = song
+        self.alias_id = alias_id
+        self.name = discord.ui.TextInput(max_length=40, placeholder="검색에 사용할 별명")
+        self.add_item(discord.ui.Label(text="별명", component=self.name))
+
+    async def on_submit(self, i):
+        if self.alias_id and i.user.id != BOT_DEVELOPER_ID:
+            return await i.response.send_message("관리자 전용입니다.", ephemeral=True)
+        await i.response.defer(ephemeral=True, thinking=True)
+        try:
+            key, name, stamp = await asyncio.to_thread(
+                db.alias_change,
+                self.song and self.song["songId"],
+                self.name.value,
+                i.user.id,
+                self.alias_id,
+            )
+            await refresh_song_lookup()
+        except ValueError as e:
+            return await i.followup.send(str(e), ephemeral=True)
+        await i.followup.send("별명을 저장했습니다.", ephemeral=True)
+        if self.alias_id:
+            if i.message and i.message.embeds:
+                embed = i.message.embeds[0]
+                embed.set_field_at(
+                    1, name="등록 별명", value=discord.utils.escape_markdown(name), inline=False
+                )
+                await i.message.edit(embed=embed)
+            return
+        try:
+            user = client.get_user(BOT_DEVELOPER_ID) or await client.fetch_user(BOT_DEVELOPER_ID)
+            await user.send(
+                embed=alias_embed(self.song["title"], name, i.user.id, stamp),
+                view=AliasAdmin(key),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            logging.warning("별명 관리자 DM 전송 실패 (%s)", key)
+
+
+class AliasAdmin(discord.ui.View):
+    def __init__(self, key):
+        super().__init__(timeout=None)
+        self.key = key
+        self.edit.custom_id = f"alias:edit:{key}"
+        self.remove.custom_id = f"alias:remove:{key}"
+
+    async def interaction_check(self, i):
+        return i.user.id == BOT_DEVELOPER_ID and i.guild is None
+
+    @discord.ui.button(label="별칭 수정", custom_id="alias:edit", style=discord.ButtonStyle.primary)
+    async def edit(self, i, b):
+        await i.response.send_modal(AliasModal(alias_id=self.key))
+
+    @discord.ui.button(label="별칭 제거", custom_id="alias:remove", style=discord.ButtonStyle.danger)
+    async def remove(self, i, b):
+        await i.response.defer()
+        try:
+            await asyncio.to_thread(db.alias_change, None, None, i.user.id, self.key)
+            await refresh_song_lookup()
+            await i.edit_original_response(content="제거된 별명입니다.", view=None)
+        except ValueError as e:
+            await i.followup.send(str(e), ephemeral=True)
+
+
 class SongResultView(discord.ui.View):
-    def __init__(self, *, user_id: int, current_chart: dict,
-                 current_p1_sheet: dict, current_p2_sheet: dict | None = None):
+    def __init__(self, *, user_id, current_chart, current_p1_sheet, current_p2_sheet=None):
         super().__init__(timeout=300)
         self.user_id = user_id
-        self.current_chart = current_chart
-        self.current_p1_sheet = current_p1_sheet
-        self.current_p2_sheet = current_p2_sheet
+        self.update_chart(current_chart, current_p1_sheet, current_p2_sheet)
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message("명령어를 실행한 사람만 사용할 수 있습니다.", ephemeral=True)
-            return False
-        return True
+    def update_chart(self, chart, sheet, p2):
+        self.current_chart, self.current_p1_sheet, self.current_p2_sheet = chart, sheet, p2
+        self.current_key = get_selection_key(chart, sheet, p2)
+        self.clear_items()
+        if hasattr(self, "reroll"):
+            self.add_item(self.reroll)
+        self.add_item(self.note_scores)
+        for label, key in [("외부출력", "external"), ("mai-notes", "notesUrl")]:
+            if sheet.get(key) and len(sheet[key]) <= 512:
+                self.add_item(discord.ui.Button(label=label, url=sheet[key]))
+        if not hasattr(self, "reroll"):
+            self.add_item(self.add_alias)
+
+    async def interaction_check(self, i):
+        if i.user.id == self.user_id:
+            return True
+        await i.response.send_message("명령어를 실행한 사람만 사용할 수 있습니다.", ephemeral=True)
+        return False
+
+    @discord.ui.button(label="별명 추가", style=discord.ButtonStyle.primary)
+    async def add_alias(self, i, b):
+        await i.response.send_modal(AliasModal(self.current_chart))
 
     @discord.ui.button(label="노트 배점", style=discord.ButtonStyle.secondary)
-    async def note_scores(self, interaction: discord.Interaction, button: discord.ui.Button):
-        embeds, errors = [], []
-        sheets = [("1P" if self.current_p2_sheet is not None else "", self.current_p1_sheet)]
-        if self.current_p2_sheet is not None:
-            sheets.append(("2P", self.current_p2_sheet))
-        for player, sheet in sheets:
-            try:
-                embeds.append(make_note_score_embed(self.current_chart, sheet, player))
-            except ValueError as error:
-                errors.append(f"{player + ': ' if player else ''}{error}")
-        await interaction.response.send_message(content='\n'.join(errors) or None,
-                                                embeds=embeds, ephemeral=True)
+    async def note_scores(self, i, b):
+        chart = self.current_chart
+        sheets = [self.current_p1_sheet, self.current_p2_sheet]
+        await i.response.defer(ephemeral=True, thinking=True)
+        files, errors = [], []
+        for player, sheet in enumerate(sheets, 1):
+            if sheet:
+                try:
+                    raw = await asyncio.to_thread(art.note_image, chart, sheet)
+                    files.append(discord.File(BytesIO(raw), filename=f"notes-{player}P.png"))
+                except ValueError as e:
+                    errors.append(f"{player}P · {e}")
+        await i.followup.send(content="\n".join(errors) or None, files=files, ephemeral=True)
 
 
 class RandomSongResultView(SongResultView):
-
-    def __init__(
-        self,
-        *,
-        user_id: int,
-        results: list[dict],
-        current_chart: dict,
-        current_p1_sheet: dict,
-        current_p2_sheet: dict | None,
-    ):
-
-        super().__init__(user_id=user_id, current_chart=current_chart,
-                         current_p1_sheet=current_p1_sheet, current_p2_sheet=current_p2_sheet)
-
-        self.user_id = user_id
-
-        # 최초 필터로 검색된 전체 후보군.
-        # 다시 뽑을 때 search_chart()를 다시 실행하지 않고
-        # 이 후보군 안에서만 선택함.
+    def __init__(self, *, results, **kwargs):
+        super().__init__(**kwargs)
         self.results = results
 
-        self.current_key = get_selection_key(
-            current_chart,
-            current_p1_sheet,
-            current_p2_sheet,
-        )
-
-
-    # -----------------------------------------------------
-    # 다시 뽑기
-    # -----------------------------------------------------
-
-    @discord.ui.button(
-        label="다시 뽑기",
-        style=discord.ButtonStyle.secondary,
-    )
-    async def reroll(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ):
-
-        # 같은 필터 검색 결과에서 다시 선택
-        chart, p1_sheet, p2_sheet = (
-            choose_chart(
-                self.results
-            )
-        )
-
-        new_key = get_selection_key(
-            chart,
-            p1_sheet,
-            p2_sheet,
-        )
-
-        # 가능하면 바로 직전에 나온 것과
-        # 동일한 곡 + 동일 채보 조합은 피함.
-        #
-        # 후보가 사실상 하나뿐인 경우를 대비해
-        # 무한루프 대신 최대 10회만 재시도.
-        for _ in range(10):
-
-            if new_key != self.current_key:
+    @discord.ui.button(label="다시 뽑기", style=discord.ButtonStyle.primary)
+    async def reroll(self, i, b):
+        for _ in range(11):
+            pick = choose_chart(self.results)
+            if get_selection_key(*pick) != self.current_key:
                 break
+        self.update_chart(*pick)
+        await i.response.edit_message(embed=make_song_embed(*pick), view=self)
 
-            chart, p1_sheet, p2_sheet = (
-                choose_chart(
-                    self.results
-                )
+
+@tree.command(name="랜덤선곡", description="밀크봇의 마이마이곡 랜덤픽")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@app_commands.rename(options="옵션")
+async def randsong(interaction: discord.Interaction, options: bool = False):
+    if _song_lookup is None:
+        return await interaction.response.send_message("곡 데이터를 준비 중입니다.", ephemeral=True)
+    if options:
+        filters = await get_song_filters(interaction)
+        if filters is None:
+            return await interaction.edit_original_response(
+                content="필터 입력 시간이 만료되었습니다.", view=None
             )
-
-            new_key = get_selection_key(
-                chart,
-                p1_sheet,
-                p2_sheet,
-            )
-
-        self.current_key = new_key
-        self.current_chart = chart
-        self.current_p1_sheet = p1_sheet
-        self.current_p2_sheet = p2_sheet
-
-        embed = make_song_embed(
-            chart,
-            p1_sheet,
-            p2_sheet,
-        )
-
-        # 새 메시지를 보내지 않고
-        # 기존 곡 임베드를 그대로 수정
-        await interaction.response.edit_message(
-            embed=embed,
-            view=self,
-        )
-
-
-# =========================================================
-# /랜덤선곡
-# =========================================================
-
-@tree.command(
-    name="랜덤선곡",
-    description="밀크봇의 마이마이곡 랜덤픽"
-)
-@app_commands.allowed_installs(
-    guilds=True,
-    users=True
-)
-@app_commands.allowed_contexts(
-    guilds=True,
-    dms=True,
-    private_channels=True,
-)
-async def randsong(
-    interaction: discord.Interaction
-) -> None:
-
-    # =====================================================
-    # 1. 필터 UI
-    # =====================================================
-
-    filters = await get_song_filters(
-        interaction
-    )
-
-    # 필터 View timeout
-    if filters is None:
-
-        try:
-            await interaction.edit_original_response(
-                content="랜덤선곡 필터 입력 시간이 만료되었습니다.",
-                embed=None,
-                view=None,
-            )
-
-        except discord.NotFound:
-            pass
-
-        return
-
-
-    # =====================================================
-    # 2. 선택한 필터로 곡 검색
-    # =====================================================
-    #
-    # search_chart() 내부에서 requests.get()을 사용하므로
-    # Discord 봇 event loop를 막지 않도록 thread에서 실행.
-    #
-    # filters는 get_song_filters()가 반환한
-    # search_chart(**filters)용 dict.
-    # =====================================================
-
-    try:
-
-        results = await asyncio.to_thread(
-            search_chart,
-            **filters,
-        )
-
-    except Exception as e:
-
-        print(
-            f"[랜덤선곡] search_chart 오류: {e}"
-        )
-
-        await interaction.edit_original_response(
-            content="곡 데이터를 검색하는 중 오류가 발생했습니다.",
-            embed=None,
-            view=None,
-        )
-
-        return
-
-
-    # =====================================================
-    # 3. 검색 결과 없음
-    # =====================================================
-
+    else:
+        filters = dict(difficulty=["master", "remaster"], diff_min=1, diff_max=15)
+        await interaction.response.defer(thinking=True)
+    results = await asyncio.to_thread(search_chart, songs=_song_lookup.songs, **filters)
     if not results:
-
-        await interaction.edit_original_response(
-            content="조건에 맞는 곡이 없습니다.",
-            embed=None,
-            view=None,
-        )
-
-        return
-
-
-    # =====================================================
-    # 4. 최초 랜덤 선곡
-    # =====================================================
-
-    chart, p1_sheet, p2_sheet = (
-        choose_chart(
-            results
-        )
-    )
-
-
-    # =====================================================
-    # 5. 곡 임베드 생성
-    # =====================================================
-
-    embed = make_song_embed(
-        chart,
-        p1_sheet,
-        p2_sheet,
-    )
-
-
-    # =====================================================
-    # 6. 결과 View
-    #
-    # 필터 결과 results 자체를 View에 저장.
-    # 따라서 다시 뽑기는 무조건 같은 필터 후보군에서 실행.
-    # =====================================================
-
+        return await interaction.edit_original_response(content="조건에 맞는 곡이 없습니다.", view=None)
+    chart, p1, p2 = choose_chart(results)
     view = RandomSongResultView(
         user_id=interaction.user.id,
         results=results,
         current_chart=chart,
-        current_p1_sheet=p1_sheet,
-        current_p2_sheet=p2_sheet,
+        current_p1_sheet=p1,
+        current_p2_sheet=p2,
     )
-
-
-    # =====================================================
-    # 7. 필터 메시지를 곡 결과로 교체
-    # =====================================================
-    #
-    # get_song_filters()가 이미 최초 interaction에
-    # 응답했기 때문에 response.send_message()를 다시 쓰면 안 됨.
-    # =====================================================
-
-    await interaction.edit_original_response(
-        content=None,
-        embed=embed,
-        view=view,
-    )
-
-# async def randsong(interaction: discord.Interaction) -> None:
-#     song_title = "INTJINTPENTJENTPINFJENFJINFPENFPISTJISFJESTJESFJESTPISTPISFPESFP"
-#     song_title = song_title if len(song_title) <= 100 else song_title[:100] + "..."
-#     song_type = "\u2060".join([
-#     "<:dx1:1546757257478410260>",
-#     "<:dx2:1546757259025977384>",
-#     "<:dx3:1546757260594778173>",
-#     "<:dx4:1546757261999738921>",
-# ])
-#     song_artist = "3markets[]"
-#     song_link = r"https://arcade-songs.zetaraku.dev/maimai/song/?id=INTJINTPENTJENTPINFJENFJINFPENFPISTJISFJESTJESFJESTPISTPISFPESFP"
-#     song_cover = r"https://dp4p6x0xfi5o9.cloudfront.net/maimai/img/cover/f13031c7d0390a23079c0b0344a272caa9dbb965d74a4d7edddcc9ae9bfee985.png"
-#     embed_color = 0x9e45e2
-#     diff_1p = "MASTER"
-#     const_1p = 13.3
-#     diff_2p = False
-#     const_2p = -1
-
-#     if diff_2p:
-#         chart_1p = f"[1P] {diff_1p} {const_1p}"
-#         chart_2p = f"[2P] {diff_2p} {const_2p}"
-#     else:
-#         chart_1p = f"{diff_1p} {const_1p}"
-#         chart_2p = ""
-    
-#     embed = discord.Embed(
-#         title=f"{song_title} {song_type}",
-#         description=song_artist,
-#         url=song_link,
-#         color=embed_color,
-#     )
-#     embed.set_thumbnail(url=song_cover)
-#     embed.add_field(name=chart_1p, value=chart_2p)
-#     view = discord.ui.View()
-
-#     view.add_item(
-#     discord.ui.Button(
-#         label="자세히 보기 [WIP]",
-#         style=discord.ButtonStyle.secondary,
-#         custom_id="detail",
-#         )
-#     )
-
-#     view.add_item(
-#         discord.ui.Button(
-#             label="다시 뽑기",
-#             style=discord.ButtonStyle.secondary,
-#             custom_id="reroll",
-#         )
-#     )
-
-#     await interaction.response.send_message(embed=embed, view=view)
-
+    await interaction.edit_original_response(content=None, embed=make_song_embed(chart, p1, p2), view=view)
 
 
 @tree.command(name="곡검색", description="곡명이나 대체어로 마이마이 곡을 검색합니다.")
 @app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.rename(song="곡", difficulty="난이도")
-@app_commands.describe(song="곡명/대체어를 입력하고 DX 또는 ST 채보를 선택하세요.",
-                       difficulty="기본 MASTER, Re:MASTER가 없으면 MASTER로 표시합니다.")
-@app_commands.choices(difficulty=[
-    app_commands.Choice(name="BASIC", value="basic"),
-    app_commands.Choice(name="ADVANCED", value="advanced"),
-    app_commands.Choice(name="EXPERT", value="expert"),
-    app_commands.Choice(name="MASTER", value="master"),
-    app_commands.Choice(name="Re:MASTER", value="remaster"),
-])
+@app_commands.describe(
+    song="곡명/대체어를 입력하고 DX, ST 또는 UTAGE 채보를 선택하세요.",
+    difficulty="기본 MASTER, Re:MASTER가 없으면 MASTER로 표시합니다.",
+)
+@app_commands.choices(
+    difficulty=[
+        app_commands.Choice(name="BASIC", value="basic"),
+        app_commands.Choice(name="ADVANCED", value="advanced"),
+        app_commands.Choice(name="EXPERT", value="expert"),
+        app_commands.Choice(name="MASTER", value="master"),
+        app_commands.Choice(name="Re:MASTER", value="remaster"),
+    ]
+)
 async def find_song(interaction: discord.Interaction, song: str, difficulty: str = "master") -> None:
     index = _song_lookup
     if index is None:
-        await interaction.response.send_message("곡 검색 데이터를 준비 중입니다. 잠시 후 다시 시도해주세요.", ephemeral=True)
+        await interaction.response.send_message(
+            "곡 검색 데이터를 준비 중입니다. 잠시 후 다시 시도해주세요.", ephemeral=True
+        )
         return
     try:
-        chart, sheet, fallback = index.select(song, difficulty)
+        chart, sheet, fallback = index.select(index.resolve_selection(song), difficulty)
     except ValueError as error:
         await interaction.response.send_message(str(error), ephemeral=True)
         return
     embed = make_song_embed(chart, sheet, None)
     if fallback:
-        embed.set_footer(text='\n'.join(part for part in [embed.footer.text,
-                              "선택한 채보에 Re:MASTER가 없어 MASTER를 표시합니다."] if part))
+        embed.set_footer(
+            text="\n".join(
+                part
+                for part in [embed.footer.text, "선택한 채보에 Re:MASTER가 없어 MASTER를 표시합니다."]
+                if part
+            )
+        )
     view = SongResultView(user_id=interaction.user.id, current_chart=chart, current_p1_sheet=sheet)
     await interaction.response.send_message(embed=embed, view=view)
 
 
 @find_song.autocomplete("song")
-async def autocomplete_song(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+async def autocomplete_song(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
     if _song_lookup is None:
         return []
-    return [app_commands.Choice(name=option['name'], value=option['value'])
-            for option in _song_lookup.autocomplete(current)]
+    return [
+        app_commands.Choice(name=option["name"], value=option["value"])
+        for option in _song_lookup.autocomplete(current)
+    ]
 
 
 @tree.command(name="겜플라이브", description="게임플라자 라이브 상태를 확인합니다.")
@@ -876,48 +709,66 @@ def build_gameplaza_live_embed(
     return embed
 
 
-def get_current_commit() -> str:
-    try:
+def deployment():
+    def git(*args):
         return subprocess.check_output(
-            ["git", "log", "-1", "--oneline"],
-            text=True,
-            timeout=3,
+            ["git", *args], encoding="utf8", timeout=4, stderr=subprocess.DEVNULL
         ).strip()
-    except Exception:
-        return "커밋 정보를 확인하지 못했습니다."
+
+    head = git("rev-parse", "HEAD")
+    if head == git("rev-parse", "origin/main") and git("branch", "--show-current") == "main":
+        return head, git("log", "-1", "--oneline")
 
 
-async def notify_developer_update() -> None:
+async def notify_developer_update():
     try:
-        user = client.get_user(BOT_DEVELOPER_ID) or await client.fetch_user(
-            BOT_DEVELOPER_ID
+        current = await asyncio.to_thread(deployment)
+        if not current:
+            return
+        commit, summary = current
+        with db.connect() as conn:
+            if conn.execute("SELECT 1 FROM state WHERE key='notified' AND value=?", (commit,)).fetchone():
+                return
+        user = client.get_user(BOT_DEVELOPER_ID) or await client.fetch_user(BOT_DEVELOPER_ID)
+        await user.send(
+            f"밀크봇 업데이트 완료!\n`{summary}`", allowed_mentions=discord.AllowedMentions.none()
         )
-        commit = await asyncio.to_thread(get_current_commit)
-        await user.send(f"밀크봇 업데이트 완료!\n`{commit}`")
-    except Exception:
-        # DM 차단, 잘못된 사용자 ID 등의 문제로 봇 자체가 종료되지는 않게 합니다.
-        return
+        with db.connect() as conn:
+            conn.execute("REPLACE INTO state VALUES('notified',?)", (commit,))
+        logging.info("업데이트 알림 완료 %s", commit[:10])
+    except (OSError, subprocess.SubprocessError, discord.HTTPException):
+        logging.warning("업데이트 알림 실패")
+
+
+_listener = None
+_ready_lock = asyncio.Lock()
+maimai_ui.register(tree, lambda: _song_lookup, lambda: _listener is not None)
 
 
 @client.event
-async def on_ready() -> None:
-    global _synced, _update_dm_sent, _song_lookup_task
+async def on_ready():
+    global _synced, _song_lookup_task, _listener
+    async with _ready_lock:
+        if _song_lookup_task is None or _song_lookup_task.done():
+            await asyncio.to_thread(db.migrate)
+            await refresh_song_lookup()
+            _song_lookup_task = asyncio.create_task(keep_song_lookup_updated())
+        if not _synced:
+            with db.connect() as conn:
+                for (key,) in conn.execute("SELECT id FROM aliases"):
+                    client.add_view(AliasAdmin(key))
+            if maishift.configured() and _listener is None:
+                try:
+                    _listener = await maishift.listen()
+                except (ValueError, OSError):
+                    logging.warning("OAuth 콜백 설정을 확인하세요.")
+            await tree.sync()
+            for guild in client.guilds:
+                await tree.sync(guild=guild)
+            _synced = True
+            await notify_developer_update()
+            logging.info("Milkbot ready")
 
-    if _song_lookup_task is None or _song_lookup_task.done():
-        await refresh_song_lookup()
-        _song_lookup_task = asyncio.create_task(keep_song_lookup_updated())
 
-    if not _synced:
-        await tree.sync()
-        for guild in client.guilds:
-            await tree.sync(guild=guild)
-        _synced = True
-
-    if not _update_dm_sent:
-        await notify_developer_update()
-        _update_dm_sent = True
-
-    print(f"Logged in as {client.user}")
-
-
-client.run(TOKEN, root_logger=True)
+if __name__ == "__main__":
+    client.run(TOKEN, root_logger=True)

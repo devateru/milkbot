@@ -10,3 +10,6 @@ __pycache__/
 .song_aliases_cache.json
 .song_aliases_cache.json.tmp
 /data/maimai-analysis.sqlite3*
+
+/data/maimai.sqlite3*
+/data/maishift-users.sqlite3*

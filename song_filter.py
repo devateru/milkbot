@@ -1,4 +1,6 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, asdict
+import json
+from maimai_db import connect, VERSIONS
 
 import discord
 
@@ -55,59 +57,10 @@ UTAGE_CATEGORY = "宴会場"
 # 실제 data.json 값과 다르면 여기만 수정
 # =========================================================
 
-OLD_VERSIONS = [
-    "maimai",
-    "maimai PLUS",
-    "GreeN",
-    "GreeN PLUS",
-    "ORANGE",
-    "ORANGE PLUS",
-    "PiNK",
-    "PiNK PLUS",
-    "MURASAKi",
-    "MURASAKi PLUS",
-    "MiLK",
-    "MiLK PLUS",
-    "FiNALE",
-]
+OLD_VERSIONS = list(VERSIONS[:13])
+NEW_VERSIONS = list(VERSIONS[13:-1])
+ALL_VERSIONS = set(OLD_VERSIONS + NEW_VERSIONS)
 
-NEW_VERSIONS = [
-    "maimaiでらっくす",
-    "maimaiでらっくす PLUS",
-    "Splash",
-    "Splash PLUS",
-    "UNiVERSE",
-    "UNiVERSE PLUS",
-    "FESTiVAL",
-    "FESTiVAL PLUS",
-    "BUDDiES",
-    "BUDDiES PLUS",
-    "PRiSM",
-    "PRiSM PLUS",
-    "CiRCLE",
-    "CiRCLE PLUS",
-]
-
-ALL_VERSIONS = set(
-    OLD_VERSIONS + NEW_VERSIONS
-)
-
-
-# NEW = 현재 레이팅 신곡
-RATING_NEW_VERSIONS = {
-    "CiRCLE",
-    "CiRCLE PLUS",
-}
-
-# OLD = NEW 이외
-RATING_OLD_VERSIONS = (
-    ALL_VERSIONS - RATING_NEW_VERSIONS
-)
-
-
-# =========================================================
-# 필터 상태
-# =========================================================
 
 @dataclass
 class FilterState:
@@ -129,6 +82,7 @@ class FilterState:
 
     # UTAGE 기본 OFF
     utage: bool = False
+    era: str = ""
 
     # 버전 기본 전체 ON
     versions: set[str] = field(
@@ -174,16 +128,13 @@ class DifficultyModal(discord.ui.Modal):
         self.target = target
 
         self.input = discord.ui.TextInput(
-            label=title,
             placeholder="예: 13.7",
             default=f"{current:.1f}",
             required=True,
             max_length=4,
         )
 
-        self.add_item(
-            self.input
-        )
+        self.add_item(discord.ui.Label(text=title, component=self.input))
 
     async def on_submit(
         self,
@@ -601,19 +552,51 @@ class ResetButton(discord.ui.Button):
 # =========================================================
 
 class PresetButton(discord.ui.Button):
-
     def __init__(self):
         super().__init__(
-            label="프리셋 저장 [WIP]",
+            label="프리셋 저장",
             style=discord.ButtonStyle.secondary,
-            disabled=True,
             row=4,
         )
 
+    async def callback(self, interaction):
+        view = self.view
+        if not view.state.versions or (
+            not view.state.utage and (not view.state.categories or not view.state.difficulties)
+        ):
+            await interaction.response.send_message("비어 있는 필터를 선택해주세요.", ephemeral=True)
+            return
+        save_preset(view.user_id, view.state)
+        await interaction.response.send_message("다음 필터 화면에 이 설정을 불러옵니다.", ephemeral=True)
 
-# =========================================================
-# 제출 버튼
-# =========================================================
+
+def save_preset(uid, state):
+    with connect() as db:
+        db.execute("REPLACE INTO presets VALUES(?,?)", (uid, json.dumps(asdict(state), default=sorted)))
+
+
+def preset(uid):
+    with connect() as db:
+        row = db.execute("SELECT data FROM presets WHERE user=?", (uid,)).fetchone()
+    if not row:
+        return FilterState()
+    return FilterState(**{k: set(v) if isinstance(v, list) else v for k, v in json.loads(row[0]).items()})
+
+
+class EraButton(discord.ui.Button):
+    def __init__(self, era):
+        super().__init__(
+            label={"": "신곡/구곡 전체", "new": "신곡만", "old": "구곡만"}[era],
+            row=1,
+            style=discord.ButtonStyle.primary,
+        )
+
+    async def callback(self, interaction):
+        view = self.view
+        view.state.era = {"": "new", "new": "old", "old": ""}[view.state.era]
+        view.render()
+        await interaction.response.edit_message(view=view)
+
 
 class SubmitButton(discord.ui.Button):
 
@@ -656,7 +639,7 @@ class SongFilterView(discord.ui.View):
         # 2: 난이도/2P
         self.page = 0
 
-        self.state = FilterState()
+        self.state = preset(user_id)
 
         # 최종 반환값
         self.result = None
@@ -1074,6 +1057,7 @@ class SongFilterView(discord.ui.View):
             )
         )
 
+        self.add_item(EraButton(self.state.era))
         self.add_footer(
             next_=1
         )
@@ -1084,22 +1068,6 @@ class SongFilterView(discord.ui.View):
     # -----------------------------------------------------
 
     def render_version(self):
-
-        self.add_item(
-            VersionButton(
-                label="NEW",
-                group=RATING_NEW_VERSIONS,
-                selected=self.state.versions,
-            )
-        )
-
-        self.add_item(
-            VersionButton(
-                label="OLD",
-                group=RATING_OLD_VERSIONS,
-                selected=self.state.versions,
-            )
-        )
 
         self.add_item(
             VersionButton(
@@ -1282,6 +1250,7 @@ class SongFilterView(discord.ui.View):
         # 그대로 넣을 수 있는 구조
         return {
             "category": category,
+            "era": state.era,
             "version": list(
                 state.versions
             ),
@@ -1340,14 +1309,12 @@ class SongFilterView(discord.ui.View):
         # 최종 검색 인자 저장
         self.result = self.build_result()
 
-        # get_song_filters()의 view.wait() 종료
-        self.stop()
-
         # 필터 UI 제거
         await interaction.response.edit_message(
             content="곡을 검색하고 있습니다.",
             view=None,
         )
+        self.stop()
 
 
 # =========================================================
@@ -1372,6 +1339,7 @@ async def get_song_filters(
     await interaction.response.send_message(
         content=view.page_text(),
         view=view,
+        ephemeral=True,
     )
 
     # 사용자가 [입력]을 누르거나

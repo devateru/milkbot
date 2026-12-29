@@ -1,5 +1,6 @@
 """Alias-aware song autocomplete and deterministic chart selection."""
 
+from collections import Counter
 from difflib import SequenceMatcher
 import hashlib
 import json
@@ -35,10 +36,10 @@ def title_key(text):
 
 def split_chart_name(value):
     name = unicodedata.normalize('NFKC', value).strip()
-    prefix = re.match(r'\[(STD?|DX)\]\s*', name, re.IGNORECASE)
+    prefix = re.match(r'\[(STD?|DX|UTAGE)\]\s*', name, re.IGNORECASE)
     if prefix is None:
         return None, name
-    return ('dx' if prefix[1].lower() == 'dx' else 'std'), name[prefix.end():]
+    return ('std' if prefix[1].lower().startswith('st') else prefix[1].lower()), name[prefix.end():]
 
 
 def match_score(query, term):
@@ -74,7 +75,7 @@ class SongLookup:
             key = title_key(row['title'])
             targets = {key} if key in catalog_keys else catalog_normalized.get(normalize(key), set())
             if not targets:
-                # Some wiki titles differ from the game's title. Match against
+                # Some alias titles differ from the game's title. Match against
                 # the row's aliases only when its own title has no catalog match.
                 targets = {title_key(term) for term in terms if title_key(term) in catalog_keys}
                 if not targets:
@@ -82,19 +83,22 @@ class SongLookup:
                                            for term in terms))
             if len(targets) == 1:
                 by_title.setdefault(next(iter(targets)), set()).update(terms)
+        duplicates = Counter(s['title'] for s in songs)
         for song in songs:
             title = song['title']
             terms = by_title.get(title_key(title), set())
-            search_terms = {normalize(t) for t in [title, *terms]}
+            search_terms = {normalize(t) for t in [title, *terms, *song.get('aliases', []), *(s.get('ko','') for s in song['sheets'] if s.get('ko'))]}
             search_terms.update(normalize(initials(t)) for t in list(search_terms))
             types = {s['type'] for s in song['sheets'] if self.available(s)
-                     and s['type'] in {'dx', 'std'} and s['difficulty'] in DIFFICULTIES}
-            for type_ in ('dx', 'std'):
+                     and (s['type'] == 'utage' or s['difficulty'] in DIFFICULTIES)}
+            for type_ in ('dx', 'std', 'utage'):
                 if type_ not in types:
                     continue
                 identity = song.get('songId', title)
                 value = type_ + ':' + hashlib.sha256(identity.encode('utf-8')).hexdigest()
-                label = f"[{'DX' if type_ == 'dx' else 'ST'}] {title}"
+                label = f"[{'ST' if type_ == 'std' else type_.upper()}] {title}"
+                if duplicates[title] > 1:
+                    label += ' · ' + song.get('artist','')
                 self.selections[value] = (song, type_)
                 self.entries.append({'name': label if len(label) <= 100 else label[:99] + '…',
                                      'value': value, 'terms': search_terms, 'title': title})
@@ -165,6 +169,8 @@ class SongLookup:
         song, type_ = self.selections[value]
         sheets = {s['difficulty']: s for s in song['sheets']
                   if s['type'] == type_ and self.available(s)}
+        if type_ == 'utage':
+            return song, next(iter(sheets.values())), False
         fallback = difficulty == 'remaster' and difficulty not in sheets
         selected = sheets.get('master' if fallback else difficulty)
         if selected is None:

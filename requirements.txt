@@ -1,5 +1,6 @@
-discord.py>=2.5,<3
+discord.py>=2.7,<3
 Pillow
 python-dotenv
 requests
 tzdata
+cryptography>=42

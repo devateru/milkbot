@@ -1,0 +1,263 @@
+"""Discord filters, paginated distribution and private player commands."""
+
+import asyncio
+from io import BytesIO
+
+import discord
+from discord import app_commands
+
+import distribution as stats
+import maimai_image as art
+import maishift
+
+
+def distribution_embed(result, page):
+    embed = discord.Embed(title="달성률 분포", description=result.header, color=0x50D8BF)
+    for song, s, ratio, checked in result.rows[page * 10 : page * 10 + 10]:
+        n = round((ratio or 0) * 12 / 100)
+        bar = "█" * n + "░" * (12 - n)
+        title = discord.utils.escape_markdown(song["title"])[:170]
+        embed.add_field(
+            name=("☑ " if checked else "") + title + " · " + stats.chart_label(s),
+            value=f"`{bar}`  **{stats.ratio_label(ratio)}**",
+            inline=False,
+        )
+    pages = (len(result.rows) + 9) // 10
+    embed.set_footer(
+        text=f"{page + 1} / {pages}  ·  {maishift.NOTICE}" + ("\n" + result.note if result.note else "")
+    )
+    return embed
+
+
+async def images(interaction, result, offset=0):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    files = []
+    limit = min(getattr(interaction, "filesize_limit", 8 << 20), 8 << 20)
+    try:
+        while offset < len(result.rows) and len(files) < 5:
+            raw, n = await asyncio.to_thread(art.list_page, result, offset, limit)
+            files.append(discord.File(BytesIO(raw), filename=f"list-{offset + 1}-{offset + n}.png"))
+            offset += n
+        view = discord.ui.View(timeout=600)
+        if offset < len(result.rows):
+            button = discord.ui.Button(label=f"이미지 계속 받기 ({offset + 1}번부터)")
+
+            async def more(i):
+                await images(i, result, offset)
+
+            button.callback = more
+            view.add_item(button)
+        await interaction.followup.send(files=files, view=view, ephemeral=True)
+    except ValueError as e:
+        await interaction.followup.send(str(e), ephemeral=True)
+
+
+class Pages(discord.ui.View):
+    def __init__(self, result, uid):
+        super().__init__(timeout=600)
+        self.result = result
+        self.uid = uid
+        self.page = 0
+        self.prev.disabled = True
+        self.next.disabled = len(result.rows) <= 10
+
+    def embed(self):
+        self.prev.disabled = self.page == 0
+        self.next.disabled = (self.page + 1) * 10 >= len(self.result.rows)
+        return distribution_embed(self.result, self.page)
+
+    async def interaction_check(self, i):
+        if i.user.id == self.uid:
+            return True
+        await i.response.send_message("명령어를 실행한 사용자만 조작할 수 있습니다.", ephemeral=True)
+        return False
+
+    @discord.ui.button(label="이전 페이지")
+    async def prev(self, i, b):
+        self.page = max(0, self.page - 1)
+        await i.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="다음 페이지")
+    async def next(self, i, b):
+        self.page = min((len(self.result.rows) - 1) // 10, self.page + 1)
+        await i.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="전체 리스트 이미지", style=discord.ButtonStyle.primary)
+    async def full(self, i, b):
+        await images(i, self.result)
+
+
+async def distribute(i, index, *values):
+    await i.response.defer(thinking=True, ephemeral=True)
+    try:
+        if index is None:
+            raise ValueError("곡 데이터를 준비 중입니다.")
+        try:
+            data = await asyncio.to_thread(maishift.player, i.user.id)
+        except ValueError:
+            if not values or not all(values[:3]):
+                raise
+            data = None
+        options = stats.filters(data, *values)
+        result = await asyncio.to_thread(stats.query, index.songs, data, options)
+        view = Pages(result, i.user.id)
+        await i.followup.send(embed=view.embed(), view=view, ephemeral=True)
+    except ValueError as e:
+        await i.followup.send(str(e), ephemeral=True)
+
+
+class DistributionModal(discord.ui.Modal, title="달성률분포 필터"):
+    def __init__(self, index):
+        super().__init__(timeout=300)
+        self.index = index
+        for name, hint, n in [
+            ("채보 상수 범위", "13.9~14.2", 12),
+            ("최소 레이팅", "15740", 5),
+            ("최대 레이팅 (미포함)", "15990", 5),
+        ]:
+            self.add_item(
+                discord.ui.Label(
+                    text=name,
+                    description="연동 시 비우면 자동 계산",
+                    component=discord.ui.TextInput(required=False, placeholder=hint, max_length=n),
+                )
+            )
+        for name, values in [("정렬 기준", {s: "≥ " + s for s in stats.SORTS}), ("수록 구분", stats.ERAS)]:
+            self.add_item(
+                discord.ui.Label(
+                    text=name,
+                    component=discord.ui.Select(
+                        options=[
+                            discord.SelectOption(label=v, value=k, default=j == 0)
+                            for j, (k, v) in enumerate(values.items())
+                        ]
+                    ),
+                )
+            )
+
+    async def on_submit(self, i):
+        fields = [label.component for label in self.children]
+        await distribute(
+            i, self.index, *(f.value.strip() for f in fields[:3]), *(f.values[0] for f in fields[3:])
+        )
+
+
+class Confirm(discord.ui.Modal, title="마이시프트 연동 확인"):
+    pin = discord.ui.Label(
+        text="본인이 인증한 브라우저의 확인 번호",
+        component=discord.ui.TextInput(min_length=10, max_length=10),
+    )
+
+    def __init__(self, state):
+        super().__init__(timeout=600)
+        self.state = state
+
+    async def on_submit(self, i):
+        await i.response.defer(ephemeral=True, thinking=True)
+        try:
+            item = maishift.consume(self.state, i.user.id, self.pin.component.value)
+            await asyncio.to_thread(maishift.finish, item)
+            reply = "연동했습니다. /마이시프트 기록으로 확인하세요."
+        except ValueError as e:
+            reply = str(e)
+        await i.followup.send(reply, ephemeral=True)
+
+
+class Link(discord.ui.View):
+    def __init__(self, uid):
+        super().__init__(timeout=600)
+        self.state, url = maishift.start(uid)
+        self.add_item(discord.ui.Button(label="마이시프트 열기", url=url))
+
+    @discord.ui.button(label="확인 번호 입력", style=discord.ButtonStyle.primary)
+    async def confirm(self, i, b):
+        await i.response.send_modal(Confirm(self.state))
+
+
+def register(tree, index, ready):
+    @tree.command(name="달성률분포", description="국제판 레이팅 구간별 달성률을 비교합니다.")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    @app_commands.rename(options="옵션")
+    async def distribution(i: discord.Interaction, options: bool = True):
+        if options:
+            await i.response.send_modal(DistributionModal(index()))
+        else:
+            await distribute(i, index())
+
+    group = app_commands.Group(
+        name="마이시프트",
+        description="내 마이시프트 계정",
+        allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
+        allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=True, private_channel=True),
+    )
+    tree.add_command(group)
+
+    @group.command(name="연동", description="내 국제판 기록 읽기 권한을 연결합니다.")
+    async def link(i: discord.Interaction):
+        if not ready():
+            await i.response.send_message("관리자의 마이시프트 OAuth 설정이 필요합니다.", ephemeral=True)
+            return
+        await i.response.send_message(
+            "마이시프트에서 인증한 다음 확인 번호를 입력하세요. 링크와 번호를 공유하지 마세요.\n"
+            + maishift.NOTICE,
+            view=Link(i.user.id),
+            ephemeral=True,
+        )
+
+    @group.command(name="해제", description="계정 연동을 해제하고 저장한 기록을 삭제합니다.")
+    async def unlink(i: discord.Interaction):
+        await i.response.defer(ephemeral=True, thinking=True)
+        for key, item in list(maishift.pending.items()):
+            if item["uid"] == i.user.id:
+                maishift.pending.pop(key)
+        try:
+            reply = await asyncio.to_thread(maishift.unlink, i.user.id)
+        except ValueError as e:
+            reply = str(e)
+        await i.followup.send(reply, ephemeral=True)
+
+    @group.command(name="기록", description="현재 레이팅과 B35·B15 또는 곡별 달성률을 조회합니다.")
+    @app_commands.rename(song="곡")
+    async def records(i: discord.Interaction, song: str = ""):
+        await i.response.defer(ephemeral=True, thinking=True)
+        try:
+            data = await asyncio.to_thread(maishift.player, i.user.id)
+            if not data:
+                raise ValueError("/마이시프트 연동을 먼저 실행하세요.")
+            rows = {r["chartId"]: r for r in data["records"]}
+            if song:
+                from song_lookup import normalize
+
+                query = normalize(song)
+                ids = set()
+                if index():
+                    for option in index().autocomplete(song):
+                        chart, kind = index().selections[option["value"]]
+                        ids.update(s.get("chartId") for s in chart["sheets"] if s["type"] == kind)
+                groups = [
+                    (
+                        "곡별 달성률",
+                        [k for k, r in rows.items() if query in normalize(r["title"]) or k in ids],
+                    )
+                ]
+            else:
+                groups = [("B35", data["best"]["old"]), ("B15", data["best"]["new"])]
+            lines = [
+                f"레이팅 {data['rating']} · {data['syncedAt']}" + (" · 캐시" if data.get("stale") else "")
+            ]
+            for name, keys in groups:
+                lines.append("\n" + name)
+                for k in keys:
+                    if k in rows:
+                        r = rows[k]
+                        lines.append(
+                            f"{r['title']} · {r['type']} {r['difficulty']} {r['internalLevel'] / 10:.1f} · {r['achievement'] / 10000:.4f}% · {r['rating']}"
+                        )
+            await i.followup.send(
+                lines[0] + "\n" + maishift.NOTICE,
+                file=discord.File(BytesIO("\n".join(lines).encode("utf-8-sig")), filename="records.txt"),
+                ephemeral=True,
+            )
+        except ValueError as e:
+            await i.followup.send(str(e), ephemeral=True)

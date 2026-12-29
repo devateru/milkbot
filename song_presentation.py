@@ -11,7 +11,7 @@ def song_key(song):
     title = song['title']
     if song.get('sheets') and all(s['type'] == 'utage' for s in song['sheets']):
         title = re.sub(r'^\[[^\]]+\]', '', title)
-    return unicodedata.normalize('NFKC', title).casefold().strip()
+    return unicodedata.normalize('NFKC', title).casefold().strip(), song.get('artist', '').casefold().strip()
 
 
 def enrich_song_catalog(songs, region='intl'):
@@ -45,7 +45,8 @@ def format_song_constants(chart, selected_type):
             if sheet is None:
                 continue
             constant = sheet.get('internalLevelValue')
-            values.append(f'{constant:.1f}' if constant is not None else str(sheet.get('level') or '?'))
+            value = f'{constant:.1f}' if constant is not None else str(sheet.get('level') or '?')
+            values.append(value + ('?' if sheet.get('source') == 'estimated' else ''))
         if values:
             lines.append(f"[{'DX' if type_ == 'dx' else 'ST'}] " + ' / '.join(values))
     seen = set()

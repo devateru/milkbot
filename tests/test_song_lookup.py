@@ -100,7 +100,7 @@ class SongLookupTests(unittest.TestCase):
             sheet('utage'),
         ]}], [])
         options = index.autocomplete('Song')
-        self.assertEqual(len(options), 1)
+        self.assertEqual([x["name"] for x in options], ["[DX] Song", "[UTAGE] Song"])
         self.assertEqual(index.select(options[0]['value'])[1]['internalLevelValue'], 13.2)
 
     def test_discord_limits_and_long_titles_roundtrip(self):

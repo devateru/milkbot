@@ -24,8 +24,9 @@ import maimai_db as db
 import maimai_image as art
 import maishift
 import maimai_ui
+import rating_ui
 from song_presentation import format_song_constants
-from song_filter import get_song_filters
+from song_filter import SongFilterView, SongModal
 
 load_dotenv(".env")
 
@@ -65,8 +66,15 @@ async def refresh_song_lookup():
 
 async def keep_song_lookup_updated():
     seen = None
+    cleanup = 0
     interval = max(300, int(os.getenv("MAIMAI_REFRESH", 21600)))
     while not client.is_closed():
+        if maishift.configured() and time.monotonic() >= cleanup:
+            cleanup = time.monotonic() + 3600
+            try:
+                await asyncio.to_thread(maishift.expire_records)
+            except Exception as exc:
+                logging.warning("개인 기록 정리 실패 (%s)", type(exc).__name__)
         try:
             with db.connect() as conn:
                 row = conn.execute("SELECT value FROM state WHERE key='updated'").fetchone()
@@ -191,7 +199,17 @@ def get_display_title(song_title: str) -> str:
 # DX / STD 표시
 # =========================================================
 
+_emoji_ids = None
+
+
 def get_type_icon(sheet_type: str) -> str:
+    parts = DX_EMOJIS if sheet_type == "dx" else STD_EMOJIS
+    if (
+        sheet_type in ("dx", "std")
+        and _emoji_ids is not None
+        and not all(int(x.split(":")[-1][:-1]) in _emoji_ids for x in parts)
+    ):
+        return "DX" if sheet_type == "dx" else "ST"
 
     if sheet_type == "dx":
         return DX_ICON
@@ -231,7 +249,7 @@ def format_chart(sheet: dict) -> str:
 
     return (
         f"{difficulty_name} "
-        f"{internal_level:.1f}" + ("?" if sheet.get("source")=="estimated" else "")
+        f"{internal_level:.1f}" + ("?" if sheet.get("source") in ("estimated", "maishift") else "")
     )
 
 
@@ -297,10 +315,7 @@ def make_song_embed(
     if p1_sheet.get('ko'):
         song_artist += " · " + p1_sheet['ko']
 
-    song_cover = (
-        COVER_BASE_URL
-        + chart["imageName"]
-    )
+    song_cover = p1_sheet.get("jacketUrl") or COVER_BASE_URL + chart["imageName"]
 
     # -----------------------------------------------------
     # 임베드 색
@@ -512,9 +527,9 @@ class SongResultView(discord.ui.View):
         if hasattr(self, "reroll"):
             self.add_item(self.reroll)
         self.add_item(self.note_scores)
-        for label, key in [("외부출력", "external"), ("mai-notes", "notesUrl")]:
-            if sheet.get(key) and len(sheet[key]) <= 512:
-                self.add_item(discord.ui.Button(label=label, url=sheet[key]))
+        video = sheet.get("external")
+        if video and len(video) <= 512:
+            self.add_item(discord.ui.Button(label="채보영상", url=video))
         if not hasattr(self, "reroll"):
             self.add_item(self.add_alias)
 
@@ -541,6 +556,10 @@ class SongResultView(discord.ui.View):
                     files.append(discord.File(BytesIO(raw), filename=f"notes-{player}P.png"))
                 except ValueError as e:
                     errors.append(f"{player}P · {e}")
+        if files:
+            errors.append("프레임 축은 TAP · BREAK TAP 기준입니다. 다른 노트는 판정별 감점만 참고하세요.")
+            if sheets[0].get('chartId'):
+                errors.append(maishift.NOTICE)
         await i.followup.send(content="\n".join(errors) or None, files=files, ephemeral=True)
 
 
@@ -567,14 +586,14 @@ async def randsong(interaction: discord.Interaction, options: bool = False):
     if _song_lookup is None:
         return await interaction.response.send_message("곡 데이터를 준비 중입니다.", ephemeral=True)
     if options:
-        filters = await get_song_filters(interaction)
-        if filters is None:
-            return await interaction.edit_original_response(
-                content="필터 입력 시간이 만료되었습니다.", view=None
-            )
-    else:
-        filters = dict(difficulty=["master", "remaster"], diff_min=1, diff_max=15)
-        await interaction.response.defer(thinking=True)
+        return await interaction.response.send_modal(
+            SongModal(SongFilterView(interaction.user.id, draw_song))
+        )
+    await interaction.response.defer(thinking=True)
+    await draw_song(interaction, dict(difficulty=["master", "remaster"], diff_min=1, diff_max=15))
+
+
+async def draw_song(interaction, filters):
     results = await asyncio.to_thread(search_chart, songs=_song_lookup.songs, **filters)
     if not results:
         return await interaction.edit_original_response(content="조건에 맞는 곡이 없습니다.", view=None)
@@ -742,12 +761,13 @@ async def notify_developer_update():
 
 _listener = None
 _ready_lock = asyncio.Lock()
+rating_ui.register(tree, lambda: _song_lookup, autocomplete_song)
 maimai_ui.register(tree, lambda: _song_lookup, lambda: _listener is not None)
 
 
 @client.event
 async def on_ready():
-    global _synced, _song_lookup_task, _listener
+    global _synced, _song_lookup_task, _listener, _emoji_ids
     async with _ready_lock:
         if _song_lookup_task is None or _song_lookup_task.done():
             await asyncio.to_thread(db.migrate)
@@ -762,6 +782,10 @@ async def on_ready():
                     _listener = await maishift.listen()
                 except (ValueError, OSError):
                     logging.warning("OAuth 콜백 설정을 확인하세요.")
+            try:
+                _emoji_ids = {e.id for e in await client.fetch_application_emojis() if e.available}
+            except discord.HTTPException:
+                _emoji_ids = set()
             await tree.sync()
             for guild in client.guilds:
                 await tree.sync(guild=guild)

@@ -1,60 +1,342 @@
-rank_coefficient = {
-    100.5: ["SSS+", 22.4],
-    100.4999: ["SSS", 22.2],
-    100.0: ["SSS", 21.6],
-    99.9999: ["SS+", 21.4],
-    99.5: ["SS+", 21.1],
-    99.0: ["SS", 20.8],
-    98.99: ["S+", 20.6],
-    98.0: ["S+", 20.3],
-    97.0: ["S", 20.0],
-    96.99: ["AAA", 17.6],
-    94.0: ["AAA", 16.8],
-    90.0: ["AA", 15.2],
-    80.0: ["A", 13.6],
-    79.99: ["BBB", 12.8],
-    75.0: ["BBB", 12.0],
-    70.0: ["BB", 11.2],
-    60.0: ["B", 9.6],
-    50.0: ["C", 8.0],
-    40.0: ["D", 6.4],
-    30.0: ["D", 4.8],
-    20.0: ["D", 3.2],
-    10.0: ["D", 1.6],
-    0.0: ["D", 0.0],
+"""maimai DX. Integer level ×10, achievement ×10000, coefficient ×10."""
+
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass
+from functools import lru_cache
+from time import monotonic
+
+CAP = 1005000
+LIMITS = {"new": 15, "old": 35}
+# Explicit point exceptions only. The 49.9999 and 59.9999 hypotheses are unverified.
+REVERSE = {799999: 128, 969999: 176, 989999: 206, 999999: 214, 1004999: 222}
+BORDERS = {
+    0: ("D", 0),
+    100000: ("D", 16),
+    200000: ("D", 32),
+    300000: ("D", 48),
+    400000: ("D", 64),
+    500000: ("C", 80),
+    600000: ("B", 96),
+    700000: ("BB", 112),
+    750000: ("BBB", 120),
+    800000: ("A", 136),
+    900000: ("AA", 152),
+    940000: ("AAA", 168),
+    970000: ("S", 200),
+    980000: ("S+", 203),
+    990000: ("SS", 208),
+    995000: ("SS+", 211),
+    1000000: ("SSS", 216),
+    CAP: ("SSS+", 224),
 }
+STARTS = tuple(BORDERS)
+AP = {"ALL_PERFECT", "ALL_PERFECT_PLUS"}
 
-note_weight = {
-    "tap": 1,
-    "hold": 2,
-    "slide": 3,
-    "touch": 1,
-    "break": 5
-}
 
-judgement_coefficient = {
-    "perfect": 1.0,
-    "great": 0.8,
-    "good": 0.5,
-    "miss": 0}
+def era(version, current):
+    # DX base versions start at 13. A PLUS release retains its base game.
+    return "new" if version >= 13 and (version - 13) // 2 == (current - 13) // 2 else "old"
 
-def rating_calc(diff: float, score: float, if_AP: bool = False):
-    """* 점수가 100.5 이하일 때 AP 일 수 없음"""
-    for border_index in len(rank_coefficient):
-        if score >= rank_coefficient[border_index][0]:
-            return border_index[0], round(diff * score * rank_coefficient[border_index][1]) + if_AP
-    return -1, -1
 
-def note_score_calc(tap: int, hold: int, slide: int, touch: int, break_: int):
-    denominator = tap + hold*2 + slide*3 + touch + break_*5
-    tap_score = 1 / denominator * 100
-    hold_score = 2 / denominator * 100
-    slide_score = 3 / denominator * 100
-    touch_score = 1 / denominator * 100
-    break_score = 5 / denominator + 1 / break_ * 100
-    tap_total = tap * tap_score
-    hold_total = hold * hold_score
-    slide_total = slide * slide_score
-    touch_total = touch * touch_score
-    break_total = break_ * break_score
-    return False # {"weight": [tap_total, hold_total, slide_total, touch_total, break_total], "tap": 
+def rank(score):
+    return BORDERS[STARTS[bisect_right(STARTS, score) - 1]][0]
+
+
+def rating(level, score, ap=False, version=26):
+    if not 10 <= level <= 150 or not 0 <= score <= 1010000:
+        raise ValueError("상수 또는 달성률 범위를 확인하세요.")
+    score = min(score, CAP)
+    coeff = REVERSE.get(score, BORDERS[STARTS[bisect_right(STARTS, score) - 1]][1])
+    return level * score * coeff // 100_000_000 + int(ap and version >= 25)
+
+
+@lru_cache(150)
+def steps(level):
+    """First display tick for each reachable rating, including reverse borders."""
+    starts = sorted((*STARTS, *REVERSE))
+    result = []
+    for lo, hi in zip(starts, starts[1:] + [CAP + 1]):
+        initial = rating(level, lo)
+        for value in range(initial, rating(level, hi - 1) + 1):
+            if result and result[-1][1] == value:
+                continue
+            mult = level * REVERSE.get(lo, BORDERS.get(lo, ("", 0))[1])
+            score = lo if value == initial else (value * 100_000_000 + mult - 1) // mult
+            result.append((score, value))
+    return tuple(result)
+
+
+def minimum(level, target):
+    return next((score for score, value in steps(level) if value >= target), None)
+
+
+@dataclass(frozen=True, slots=True)
+class Chart:
+    id: int
+    era: str
+    level: int
+    title: str
+    label: str
+    ceiling: int = CAP
+    estimated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Move:
+    chart: Chart
+    score: int
+    value: int
+    ap: bool = False
+
+
+def catalogue(songs, remote):
+    if not remote or remote.get("region") != "intl" or not remote.get("songs"):
+        raise ValueError("국제판 마이시프트 곡 목록을 먼저 갱신하세요.")
+    notes = {
+        s["chartId"]: s.get("noteCounts") or {}
+        for song in songs
+        for s in song["sheets"]
+        if s.get("chartId")
+    }
+    charts = {}
+    for song in remote["songs"]:
+        group = era(song["version"], remote["version"])
+        for s in song["charts"]:
+            k = s["id"]
+            label = (
+                ("ST" if song["type"] == "STANDARD" else "DX")
+                + " "
+                + s["difficulty"].replace("RE_MASTER", "Re:MASTER")
+            )
+            ceiling = 1000000 if notes.get(k, {}).get("break") == 0 else CAP
+            if k in charts or song["version"] > remote["version"]:
+                raise ValueError("국제판 곡 목록의 버전 또는 채보 ID를 확인하세요.")
+            charts[k] = Chart(
+                k,
+                group,
+                s["internalLevel"],
+                song["title"],
+                label,
+                ceiling,
+                s["internalLevelSource"] == "estimated",
+            )
+    return charts
+
+
+class Player:
+    def __init__(self, data, charts, version):
+        if data.get("stale") or data.get("version") != version or not version:
+            raise ValueError("국제판 버전이나 동기화 시각이 다릅니다. 기록과 곡 목록을 갱신하세요.")
+        if not isinstance(data.get("rating"), int):
+            raise ValueError("현재 레이팅 정보가 없습니다.")
+        self.handle = data.get("handle") or ""
+        self.current = data["rating"]
+        self.charts = charts
+        self.version = version
+        self.records = {}
+        self.base = {}
+        self.best = data["best"]
+        self.top = {}
+        for r in data["records"]:
+            k = r["chartId"]
+            c = charts.get(k)
+            if not c or c.level != r["internalLevel"] or k in self.records:
+                raise ValueError("곡 목록과 개인 기록의 채보 ID 또는 상수가 일치하지 않습니다.")
+            ap = r["combo"] in AP
+            if ap and r["achievement"] < c.ceiling:
+                raise ValueError("AP 기록과 달성률이 일치하지 않습니다.")
+            v = rating(c.level, r["achievement"], ap, version)
+            if v != r["rating"]:
+                raise ValueError("단곡 레이팅을 재현하지 못했습니다. 상수·버전·AP를 확인하세요.")
+            self.records[k] = r
+            self.base[k] = v
+        for group, n in LIMITS.items():
+            ids = self.best[group]
+            rows = sorted(((v, k) for k, v in self.base.items() if charts[k].era == group), reverse=True)[
+                :n
+            ]
+            if (
+                len(set(ids)) != len(ids)
+                or any(
+                    k not in self.records
+                    or charts[k].era != group
+                    or not self.records[k]["ratingAccurate"]
+                    or charts[k].estimated
+                    for k in ids
+                )
+                or sorted((self.base[k] for k in ids), reverse=True) != [v for v, k in rows]
+            ):
+                raise ValueError(f"B{n} 기록이 누락되었거나 상수·신구곡 분류가 일치하지 않습니다.")
+            self.top[group] = rows
+        if self.total(()) != self.current:
+            raise ValueError(
+                "현재 전체 레이팅이 계산 결과와 다릅니다. 마이시프트 기록을 다시 동기화하세요."
+            )
+
+    def cutoff(self, group, moves):
+        changed = {m.chart.id: m.value for m in moves if m.chart.era == group}
+        values = [v for v, k in self.top[group] if k not in changed] + list(changed.values())
+        n = LIMITS[group]
+        return sorted(values, reverse=True)[n - 1] if len(values) >= n else 0
+
+    def total(self, moves):
+        # Scores never decrease. Unchanged charts below the initial cutoff cannot enter.
+        changes = {m.chart.id: m for m in moves}
+        if len(changes) != len(moves):
+            raise ValueError("한 채보를 두 번 선택할 수 없습니다.")
+        total = 0
+        for group, n in LIMITS.items():
+            values = [v for v, k in self.top[group] if k not in changes]
+            values.extend(max(m.value, self.base.get(m.chart.id, 0)) for m in moves if m.chart.era == group)
+            total += sum(sorted(values, reverse=True)[:n])
+        return total
+
+    def gain(self, c, value):
+        return self.total((Move(c, 0, value),)) - self.current
+
+
+class Search:
+    """Bounded exact enumeration by depth and AP count. IDs in a fresh group are interchangeable."""
+
+    def __init__(self, player, target):
+        self.player = player
+        self.target = target
+        self.results = []
+        self.visited = 0
+        self.status = "탐색 중"
+        self.excluded = False
+
+    def run(self, cancel, seconds=10, budget=45000):
+        p = self.player
+        if self.target <= p.current:
+            self.status = "이미 달성한 목표입니다."
+            return self
+        deadline = monotonic() + seconds
+        groups = {}
+        upper = 0
+        for e, n in LIMITS.items():
+            cutoff = p.top[e][-1][0] if len(p.top[e]) == n else 0
+            maxima = []
+            for k, c in p.charts.items():
+                if c.era != e:
+                    continue
+                old = p.records.get(k)
+                ap = bool(old and old["combo"] in AP)
+                peak = rating(c.level, c.ceiling, ap, p.version)
+                maxima.append(peak)
+                if peak + (not ap) <= max(cutoff, p.base.get(k, 0)):
+                    continue
+                if c.estimated or (old and not old["ratingAccurate"]):
+                    self.excluded = True
+                    continue
+                key = (e, c.level, c.ceiling, k if old else None)
+                groups.setdefault(key, []).append(c)
+            upper += sum(sorted(maxima, reverse=True)[:n])
+        if upper + 2 < self.target:
+            self.status = "AP 2개를 포함해도 목표에 도달할 수 없습니다."
+            return self
+        slots = []
+        peaks = {e: [] for e in LIMITS}
+        for charts in groups.values():
+            c = charts[0]
+            old = p.records.get(c.id)
+            floor = p.top[c.era][-1][0] if len(p.top[c.era]) == LIMITS[c.era] else 0
+            floor = max(floor, p.base.get(c.id, 0))
+            regular = [
+                (a, v, False)
+                for a, v in steps(c.level)
+                if a <= c.ceiling and not (c.ceiling == a == 1000000) and v > floor
+            ]
+            bonus = []
+            if p.version >= 25 and (not old or old["combo"] not in AP):
+                v = rating(c.level, c.ceiling, True, p.version)
+                if v > floor:
+                    bonus = [(c.ceiling, v, True)]
+            if regular or bonus:
+                choices = regular + bonus
+                peaks[c.era].extend([rating(c.level, c.ceiling)] * min(len(charts), LIMITS[c.era]))
+                slots.append((charts, choices, [x[1] for x in choices], len(regular)))
+        slots.sort(key=lambda s: (-s[0][0].level, s[0][0].era, s[0][0].id))
+        # Relax chart identity for the bound: the i-th largest new score can at
+        # most replace the i-th lowest incumbent. Bonus points are bounded separately.
+        gains = []
+        for group, n in LIMITS.items():
+            low = sorted([v for v, _ in p.top[group]] + [0] * (n - len(p.top[group])))
+            gains.extend(max(0, peak - base) for peak, base in zip(sorted(peaks[group], reverse=True), low))
+        upper_gain = [0]
+        for gain in sorted(gains, reverse=True):
+            upper_gain.append(upper_gain[-1] + gain)
+        over = None
+        memory = 0
+        path = []
+
+        def visit(start, left, aps, used=0, first=0):
+            nonlocal over, memory
+            if cancel.is_set() or monotonic() >= deadline or memory >= budget:
+                raise InterruptedError
+            current = p.total(path)
+            if current + upper_gain[left] + aps < self.target:
+                return
+            cutoffs = {e: p.cutoff(e, path) for e in LIMITS}
+            for j in range(start, len(slots)):
+                charts, options, values, regular_count = slots[j]
+                pos = used if j == start else 0
+                c = charts[pos]
+                # A previously unselected chart displaces the current cutoff or its own old value.
+                floor = max(cutoffs[c.era], p.base.get(c.id, 0))
+                required = max(1, self.target - current - upper_gain[left - 1] - aps)
+                idx0 = max(first if j == start else 0, bisect_left(values, floor + required))
+                if aps == left:
+                    idx0 = max(idx0, regular_count)
+                indices = range(idx0, len(options) if aps else regular_count)
+                for idx in indices if left == 1 else reversed(indices):
+                    score, v, ap = options[idx]
+                    self.visited += 1
+                    if self.visited % 512 == 0 and (cancel.is_set() or monotonic() >= deadline):
+                        raise InterruptedError
+                    path.append(Move(c, score, v, ap))
+                    value = current + v - floor
+                    if value >= self.target:
+                        if left == 1 and (
+                            value == self.target or not self.results or over is not None and value <= over
+                        ):
+                            if p.total(path) == value and all(
+                                p.total(path[:i] + path[i + 1 :]) < value for i in range(len(path))
+                            ):
+                                if (
+                                    value == self.target
+                                    and over is not None
+                                    or value > self.target
+                                    and (over is None or value < over)
+                                ):
+                                    self.results.clear()
+                                    memory = 0
+                                over = value if value > self.target else None
+                                self.results.append(tuple(path))
+                                memory += len(path)
+                                if memory >= budget:
+                                    raise InterruptedError
+                        path.pop()
+                        if left == 1:
+                            break
+                        continue
+                    if left > 1:
+                        if pos + 1 < len(charts):
+                            visit(j, left - 1, aps - ap, pos + 1, idx)
+                        else:
+                            visit(j + 1, left - 1, aps - ap)
+                    path.pop()
+
+        try:
+            for depth in range(
+                1,
+                min(len(gains), self.target - p.current) + 1,
+            ):
+                for aps in range(min(depth, 2) + 1):
+                    visit(0, depth, aps)
+            self.status = "탐색 완료"
+        except InterruptedError:
+            self.status = "사용자 취소 · 일부 결과" if cancel.is_set() else "시간·메모리 한도 · 일부 결과"
+        if self.excluded:
+            self.status += " · 미확정 상수 제외"
+        return self

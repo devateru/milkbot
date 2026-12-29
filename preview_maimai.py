@@ -13,10 +13,14 @@ import bot
 import distribution as stats
 import maimai_db
 from maimai_image import text, jacket, cover, note_image, list_page
-from maimai_ui import DistributionModal, Pages
-from song_filter import SongFilterView
+from maimai_ui import Pages
+import discord
+import threading
+import mai_calculator as calc
+import rating_ui as ui
+from song_filter import SongFilterView, SongModal, FilterState
 
-OUT = Path("previews")
+OUT = Path("previews/v2")
 BG = "#292b30"
 CARD = "#222429"
 FG = "#f4f5f8"
@@ -44,7 +48,7 @@ def preview(filename, view, embed=None, message="", song=None):
     text(d, 100, 52, "밀크봇", 28, bold=True)
     d.rounded_rectangle((192, 37, 248, 68), 6, "#5865f2")
     text(d, 220, 52, "앱", 19, align="center", bold=True)
-    text(d, 914, 53, "Discord UI 미리보기", 20, DIM, align="right")
+    text(d, 914, 53, "테스트 데이터   ·   Discord UI 미리보기", 20, DIM, align="right")
     y = 102
     if embed:
         data = embed.to_dict()
@@ -52,14 +56,32 @@ def preview(filename, view, embed=None, message="", song=None):
         h = (
             92
             + len(data.get("description", "").splitlines()) * 39
-            + len(data["fields"]) * 90
+            + sum(90 + 36 * f["value"].count("\n") for f in data.get("fields", []))
             + len(footer) * 36
         )
         d.rounded_rectangle((32, y, 920, y + h), 14, CARD)
         d.rectangle((32, y, 39, y + h), fill="#%06x" % data["color"])
         if song:
             jacket(im, cover(song["imageName"]), 746, y + 24, 148)
-        text(d, 66, y + 49, clean(data["title"]), 33, "#78baff" if "url" in data else FG, 660, bold=True)
+        title = data["title"]
+        parts = [Path("..") / (name + ".png") for name in re.findall(r"<:(dx\d|st\d):", title)]
+        if parts and all(p.is_file() for p in parts):
+            length = text(d, 66, y + 49, clean(title.split("<:")[0].strip()), 33, "#78baff", 515, bold=True)
+            for k, p in enumerate(parts):
+                with Image.open(p) as icon:
+                    icon = icon.convert("RGBA")
+                    im.paste(icon, (80 + length + 32 * k, y + 33), icon)
+        else:
+            text(
+                d,
+                66,
+                y + 49,
+                clean(title),
+                33,
+                "#78baff" if "url" in data else FG,
+                660 if song else 820,
+                bold=True,
+            )
         y += 88
         for line in data.get("description", "").splitlines():
             text(d, 66, y + 10, clean(line), 25, DIM, 655 if song else 820)
@@ -73,14 +95,17 @@ def preview(filename, view, embed=None, message="", song=None):
             else:
                 text(d, 66, y + 21, label, 26, FG, 650 if song else 825, bold=True)
             value = clean(field["value"])
-            if "█" in value:
-                bar, pct = value.split()
+            if "█" in value or "░" in value:
+                bar, pct = value.split(maxsplit=1)
                 for i, t in enumerate(bar):
                     x = 67 + i * 21
                     d.rectangle((x, y + 48, x + 18, y + 68), FG if t == "█" else "#565963")
                 text(d, 345, y + 58, pct, 25, FG, bold=True)
             else:
-                text(d, 66, y + 59, value, 25, DIM, 825)
+                for j, line in enumerate(value.split("\n")):
+                    if j:
+                        y += 36
+                    text(d, 66, y + 59, line, 25, DIM, 825)
             y += 90
         for line in footer:
             text(d, 66, y + 8, clean(line), 21, DIM, 815, bold=True)
@@ -91,7 +116,7 @@ def preview(filename, view, embed=None, message="", song=None):
             text(d, 36, y + 15, clean(line), 27, FG)
             y += 44
         y += 8
-    if isinstance(view, DistributionModal):
+    if isinstance(view, discord.ui.Modal):
         text(d, 35, y + 17, view.title, 34, bold=True)
         y += 85
         for child in view.children:
@@ -101,16 +126,18 @@ def preview(filename, view, embed=None, message="", song=None):
             y += 30
             c = child.component
             select = hasattr(c, "options")
-            value = next(o.label for o in c.options if o.default) if select else c.placeholder
+            value = (
+                ", ".join(o.label for o in c.options if o.default) if select else c.default or c.placeholder
+            )
             d.rounded_rectangle((34, y, 914, y + 66), 9, "#191a1d")
-            text(d, 58, y + 33, value, 27, FG if select else DIM)
+            text(d, 58, y + 33, value, 27, FG if select else DIM, 776)
             if select:
                 d.line([(855, y + 29), (867, y + 41), (879, y + 29)], DIM, 3)
             y += 114
         d.rounded_rectangle((742, y, 915, y + 64), 10, "#5865f2")
         text(d, 828, y + 32, "제출", 26, align="center", bold=True)
         y += 65
-    else:
+    elif view:
         for row in view.to_components():
             x = 34
             for b in row["components"]:
@@ -140,7 +167,7 @@ def preview(filename, view, embed=None, message="", song=None):
 
 
 async def main():
-    OUT.mkdir(exist_ok=True)
+    OUT.mkdir(exist_ok=True, parents=True)
     index = maimai_db.index()
     for n, title in enumerate(["OV3RCLOCK", "Glorious Crown"]):
         song, s, _ = index.select(index.resolve_selection(title))
@@ -150,14 +177,11 @@ async def main():
             if n
             else bot.SongResultView(**args)
         )
-        preview(
-            "03-random.png" if n else "01-search.png", view, bot.make_song_embed(song, s, None), song=song
-        )
-        (OUT / ("09-zero.png" if n else "08-notes.png")).write_bytes(note_image(song, s))
-    view = SongFilterView(1)
-    preview("02-filter.png", view, message=view.page_text())
-    preview("04-alias.png", bot.AliasAdmin(1), bot.alias_embed("OV3RCLOCK", "오버클럭", 1, 1798531200))
-    preview("05-options.png", DistributionModal(index))
+        preview("14-std.png" if n else "01-search.png", view, bot.make_song_embed(song, s, None), song=song)
+        (OUT / ("08-glorious.png" if n else "07-ov3rclock.png")).write_bytes(note_image(song, s))
+        if not n:
+            track, sheet = song, dict(s, chartId=100)
+    preview("02-filter.png", SongModal(SongFilterView(1, None, FilterState())))
     # Real international charts, deterministic synthetic score buckets and personal records.
     songs = [song for song in index.songs if any(s["internalLevelValue"] >= 14.9 for s in song["sheets"])]
     ids = []
@@ -183,14 +207,70 @@ async def main():
             ],
         )
 
-    data = dict(records=[dict(chartId=k, achievement=1005100) for k in ids[1::3]])
+    data = dict(handle="milk_test", records=[dict(chartId=k, achievement=1005100) for k in ids[1::3]])
     with patch("maishift.public", fixture):
-        result = stats.query(songs, data, stats.filters(data, "14.9~15.0", "15740", "15990"))
-    view = Pages(result, 1)
-    preview("06-distribution.png", view, view.embed())
-    raw, n = list_page(result, 0)
-    assert n == len(result.rows)
-    (OUT / "07-list.png").write_bytes(raw)
+        for name, profile, lo, hi in [
+            ("04-personal", data, "15500", "15750"),
+            ("05-public", None, "15760", "15990"),
+            ("06-estimate", data, "15740", "15990"),
+        ]:
+            result = stats.query(songs, profile, stats.filters(profile, "14.9~15.0", lo, hi))
+            raw, n = list_page(result, 0)
+            assert n == len(result.rows)
+            (OUT / (name + ".png")).write_bytes(raw)
+            if name == "04-personal":
+                view = Pages(result, 1)
+                preview("03-distribution.png", view, view.embed())
+
+    p = example_player()
+    for name, pages in [
+        ("09-basic", ui.rating_pages(148)),
+        ("10-linked", ui.rating_pages(148, track, sheet, p)),
+        ("11-constant", ui.rating_pages(145, player=p)),
+    ]:
+        preview(name + ".png", ui.Pager(pages), pages[0])
+    for name, delta in [("12-new", 4), ("13-ap", 15)]:
+        search = calc.Search(p, p.current + delta).run(threading.Event())
+        pages = ui.combo_pages(search)
+        preview(name + ".png", ui.Pager(pages) if len(pages) > 1 else None, pages[0])
+
+
+def example_player():
+    charts = {}
+    records = []
+    best = {"new": [], "old": []}
+
+    def add(k, group, level, name, score, ap=False):
+        charts[k] = calc.Chart(k, group, level, name, "DX MASTER")
+        if score:
+            records.append(
+                dict(
+                    chartId=k,
+                    internalLevel=level,
+                    achievement=score,
+                    ratingAccurate=True,
+                    rating=calc.rating(level, score, ap),
+                    combo="ALL_PERFECT" if ap else "PLAYED",
+                )
+            )
+            best[group].append(k)
+
+    for k in range(49):
+        add(k, "new" if k < 14 else "old", 140 if k < 14 else 141, "Test Track " + str(k), calc.CAP, k != 1)
+    add(100, "new", 148, "OV3RCLOCK", 1001000)
+    for k in range(6):
+        add(101 + k, "new" if k < 3 else "old", 142 + k % 3, "New " + str(k), None)
+    return calc.Player(
+        dict(
+            rating=sum(r["rating"] for r in records),
+            records=records,
+            best=best,
+            version=26,
+            handle="milk_test",
+        ),
+        charts,
+        26,
+    )
 
 
 if __name__ == "__main__":

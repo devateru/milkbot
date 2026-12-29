@@ -30,6 +30,10 @@ class Unavailable(ValueError):
     pass
 
 
+class Revoked(ValueError):
+    pass
+
+
 def pace(cost, retry=0):
     # Leaky bucket in seconds of outstanding work. Limit bursts to 100 of 120 units.
     # Reserve the remaining 20 units for in-flight requests and clock skew.
@@ -78,6 +82,11 @@ def request(path, cost, token=None, form=None):
                     return {}
                 if r.status_code == 200:
                     return r.json()
+                if r.status_code in (400, 401) and (token or form):
+                    error = r.json().get("error")
+                    code = error.get("code") if isinstance(error, dict) else error
+                    if code in ("invalid_token", "invalid_grant"):
+                        raise Revoked("마이시프트 인증이 만료되었거나 철회되었습니다. 다시 연동하세요.")
                 if r.status_code < 500:
                     raise ValueError("마이시프트 인증 또는 요청을 확인하세요. 만료 시 다시 연동하세요.")
             except (requests.RequestException, json.JSONDecodeError):
@@ -169,18 +178,61 @@ def exchange(**form):
     )
 
 
-def player(uid):
+def forget(uid):
+    with users() as db:
+        db.execute("DELETE FROM accounts WHERE uid=?", (uid,))
+
+
+def refresh_access(uid, session):
+    if session["expires"] <= time.time() + 60:
+        session.update(exchange(grant_type="refresh_token", refresh_token=session["refresh"]))
+        save(uid, session)
+        return True
+    return False
+
+
+def expire_records():
+    # Check dormant grants at most daily, without fetching play records.
+    with users() as db:
+        ids = db.execute("SELECT uid FROM accounts").fetchall()
+    for (uid,) in ids:
+        with accounts[uid % len(accounts)]:
+            session = load(uid)
+            if not session:
+                continue
+            now = time.time()
+            if session.get("data") and now - session["cached"] >= 86400:
+                session.pop("data")
+                save(uid, session)
+            if now - max(session.get("checked", 0), session.get("cached", 0)) < 86400:
+                continue
+            try:
+                if not refresh_access(uid, session):
+                    request("v1/me?region=intl", 5, session["access"])
+            except Revoked:
+                forget(uid)
+                continue
+            except ValueError:
+                continue
+            session["checked"] = now
+            save(uid, session)
+
+
+def player(uid, refresh=False):
     with accounts[uid % len(accounts)]:
         session = load(uid)
         if not session:
             return None
         old = session.get("data")
-        if old and time.time() - session["cached"] < int(os.getenv("MAISHIFT_PLAYER_TTL", 600)):
+        ttl = min(86400, int(os.getenv("MAISHIFT_PLAYER_TTL", 600)))
+        if (
+            old
+            and "version" in old
+            and time.time() - session["cached"] < (min(ttl, 10) if refresh else ttl)
+        ):
             return old
         try:
-            if session["expires"] <= time.time() + 60:
-                session.update(exchange(grant_type="refresh_token", refresh_token=session["refresh"]))
-                save(uid, session)
+            refresh_access(uid, session)
             me = request("v1/me?region=intl", 5, session["access"])
             if me["playerId"] != session["id"]:
                 raise ValueError("계정 정보가 일치하지 않습니다.")
@@ -188,6 +240,8 @@ def player(uid):
             if records["region"] != "intl" or not me.get("profile"):
                 raise ValueError("국제판 기록이 없습니다.")
             data = dict(
+                version=records.get("version"),
+                handle=records.get("handle") or me.get("handle") or "",
                 rating=me["profile"]["rating"],
                 syncedAt=records["syncedAt"],
                 records=records["records"],
@@ -196,6 +250,11 @@ def player(uid):
             session.update(data=data, cached=time.time())
             save(uid, session)
             return data
+        except (TypeError, KeyError):
+            raise ValueError("마이시프트 계정이나 개인 기록 정보가 누락되었습니다.") from None
+        except Revoked:
+            forget(uid)
+            raise
         except Unavailable:
             if old and time.time() - session["cached"] < 86400:
                 return dict(old, stale=True)
@@ -207,8 +266,7 @@ def unlink(uid):
         session = load(uid)
         if not session:
             return "연동된 계정이 없습니다."
-        with users() as db:
-            db.execute("DELETE FROM accounts WHERE uid=?", (uid,))
+        forget(uid)
         try:
             request("oauth/revoke", 1, form={"token": session["refresh"]})
         except ValueError:
@@ -285,6 +343,7 @@ def finish(item):
             redirect_uri=os.environ["MAISHIFT_REDIRECT_URI"],
         )
         try:
+            session["checked"] = time.time()
             session["id"] = request("v1/me?region=intl", 5, session["access"])["playerId"]
             save(uid, session)
         except Exception:

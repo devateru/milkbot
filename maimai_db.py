@@ -11,6 +11,7 @@ import sqlite3
 import time
 from urllib.parse import quote
 
+from mai_calculator import era
 import requests
 from dotenv import load_dotenv
 
@@ -226,7 +227,8 @@ def merge(songs, shift, manifest, prior):
                         ko=remote["titleTranslations"].get("ko", ""),
                         version=VERSIONS[remote["version"]],
                         regions={"intl": True},
-                        era="new" if cycle(remote["version"]) == cycle(shift["version"]) else "old",
+                        era=era(remote["version"], shift["version"]),
+                        jacketUrl=remote.get("jacketUrl"),
                     )
             if not sheet["regions"].get("intl"):
                 continue
@@ -259,10 +261,6 @@ def merge(songs, shift, manifest, prior):
                 if c["id"] not in used:
                     issues.append(("maishift", str(c["id"]), "no arcade match"))
     return catalog, issues
-
-
-def cycle(v):
-    return (v - 13) // 2 if v >= 13 else -1
 
 
 def refresh(force=False):

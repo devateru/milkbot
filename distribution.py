@@ -7,6 +7,8 @@ from urllib.parse import urlencode
 from dataclasses import dataclass
 
 import maishift
+from mai_calculator import CAP, rating as chart_rating
+from statistics import fmean
 
 SCORES = {
     "AAA": 940000,
@@ -35,9 +37,8 @@ def automatic(data, era):
     if len(set(ids)) != n or any(i not in records or not records[i].get("ratingAccurate") for i in ids):
         raise ValueError(f"B{n} 기록이 부족하거나 상수가 미확정입니다. 상수를 직접 입력하세요.")
     rating = min(records[i]["rating"] for i in ids)
-    # floor((level/10) * 1.005 * 22.4)
     for level in range(10, 151):
-        if level * 1005 * 224 // 100000 >= rating:
+        if chart_rating(level, CAP) >= rating:
             return level, level + 5
     raise ValueError("해당 레이팅에 대응하는 상수가 없습니다. 직접 입력하세요.")
 
@@ -100,7 +101,7 @@ def counts(row, sort):
     return (hit, n - hit) if 0 <= hit <= n else None
 
 
-def percent(parts, values, low, high):
+def estimate(parts, values, low, high):
     if not parts or len(parts) != len(values) or any(v is None for v in values):
         return None
     totals = [Fraction(), Fraction()]
@@ -120,7 +121,16 @@ def percent(parts, values, low, high):
             x, y = max(a, low) - mid, min(b, high) - mid
             totals[j] += (y - x) * (density + slope * (x + y) / 2)
     if sum(totals):
-        return float(max(0, min(100, 100 * totals[0] / sum(totals))))
+        return (
+            float(max(0, min(100, 100 * totals[0] / sum(totals)))),
+            sum(sum(pair) for pair in values),
+            float(sum(totals)),
+        )
+
+
+def percent(parts, values, low, high):
+    result = estimate(parts, values, low, high)
+    return result[0] if result else None
 
 
 def achieved(record, sort):
@@ -137,6 +147,13 @@ class Result:
     header: str
     note: str
     rows: list
+    handle: str = ""
+    source: str = "maishift 데이터"
+
+    @property
+    def average(self):
+        values = [row[2] for row in self.rows if row[2] is not None]
+        return fmean(values) if values else None
 
 
 def query(songs, data, options):
@@ -171,8 +188,12 @@ def query(songs, data, options):
     results = []
     for song, s in candidates:
         cid = s.get("chartId")
-        ratio = percent(parts, [t.get(cid) for t in tables], low, high)
-        results.append((song, s, ratio, achieved(records.get(cid), sort)))
+        ratio, sample, population = estimate(parts, [t.get(cid) for t in tables], low, high) or (
+            None,
+            None,
+            None,
+        )
+        results.append((song, s, ratio, achieved(records.get(cid), sort), sample, population))
     results.sort(key=lambda x: (-(x[2] if x[2] is not None else -1), x[0]["title"], x[1]["difficulty"]))
 
     def span(r):
@@ -188,13 +209,26 @@ def query(songs, data, options):
         header += f"\n적용 레이팅 {parts[0][0]}~{parts[0][1]}"
     if data and data.get("stale"):
         header += "\n개인 기록은 이전 캐시 기준입니다."
-    return Result(header, note, results)
+    source = "maishift 데이터"
+    if note == APPROX:
+        partial = [
+            f"{a}–{b} 구간 {100 * (min(b, high) - max(a, low)) / (b - a):g}% 반영"
+            for a, b in parts
+            if low > a or high < b
+        ]
+        source += " 기반 추정치 (" + ", ".join(partial) + ")"
+    elif note == SINGLE:
+        source += f" · 실제 적용 {parts[0][0]}–{parts[0][1]}"
+    handle = data.get("handle") if data and data.get("records") else ""
+    return Result(header, note, results, handle or "", source)
 
 
 def chart_label(s):
     kind = "ST" if s["type"] == "std" else s["type"].upper()
     diff = "Re:MASTER" if s["difficulty"] == "remaster" else s["difficulty"].upper()
-    return f"{kind} {diff} {s['internalLevelValue']:.1f}" + ("?" if s.get("source") == "estimated" else "")
+    return f"{kind} {diff} {s['internalLevelValue']:.1f}" + (
+        "?" if s.get("source") in ("estimated", "maishift") else ""
+    )
 
 
 def ratio_label(ratio):

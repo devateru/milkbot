@@ -9,14 +9,14 @@ import unittest
 from unittest.mock import patch, Mock, AsyncMock
 
 from cryptography.fernet import Fernet
-from PIL import Image
+from PIL import Image, ImageColor
 
 import distribution as stats
 import maimai_db as db
 import maimai_image as art
 import maimai_ui as ui
 import maishift as api
-from song_filter import SongFilterView, save_preset, preset
+from song_filter import SongModal, build_result, SongFilterView, save_preset, preset
 from song_search import search_chart
 from song_lookup import SongLookup
 
@@ -115,25 +115,21 @@ class Database(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 db.alias_change("a", invalid, 2)
         db.alias_change(None, "새별명", 3, uid)
-        view = SongFilterView(42)
+        view = SongFilterView(42, None)
         view.state.p2_difficulties = {"master"}
         view.state.era = "new"
         save_preset(42, view.state)
-        self.assertEqual(view.state, SongFilterView(42).state)
+        self.assertEqual(view.state, SongFilterView(42, None).state)
         self.assertNotEqual(view.state, preset(9))
-        for page in range(3):
-            view.page = page
-            view.render()
-            self.assertTrue(
-                any(
-                    x.get("label") == "프리셋 저장"
-                    for row in view.to_components()
-                    for x in row["components"]
-                )
-            )
+        buttons = [b.label for b in view.children]
+        self.assertIn("프리셋 저장", buttons)
+        self.assertNotIn("프리셋 초기화", buttons)
+        modal = SongModal(view)
+        self.assertEqual([o.value for o in modal.children[3].component.options if o.default], ["new"])
+        self.assertTrue(SongModal(view, True).children[2].component.options[3].default)
         db.refresh()
         self.assertTrue(Path(str(db.DB) + ".bak").exists())
-        self.assertEqual(len(search_chart(songs=db.index().songs, **view.build_result())), 1)
+        self.assertEqual(len(search_chart(songs=db.index().songs, **build_result(view.state))), 1)
         with patch("maimai_db.get_data", return_value=([], 0)), self.assertRaises(ValueError):
             db.refresh()
         with closing(sqlite3.connect(str(db.DB) + ".lock")) as lock:
@@ -149,22 +145,23 @@ class Database(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_filter_submit_and_privacy(self):
-        from song_filter import get_song_filters
-
-        i = Mock()
+        i = Mock(message=None)
         i.user.id = 10
-
-        async def submit(**payload):
-            self.assertTrue(payload["ephemeral"])
-            click = Mock()
-            click.response.edit_message = AsyncMock()
-            view = payload["view"]
-            view.state.era = "new"
-            await view.submit(click)
-            click.response.edit_message.assert_awaited_once()
-
-        i.response.send_message = submit
-        self.assertEqual((await get_song_filters(i))["era"], "new")
+        i.response = AsyncMock()
+        draw = AsyncMock()
+        view = SongFilterView(10, draw)
+        modal = SongModal(view)
+        components = modal.to_dict()["components"]
+        self.assertEqual(len(components), 5)
+        for item, val in zip(components, [["maimai"], ["dx"], ["master"], ["new"], "13.9~14.2"]):
+            item["component"]["values" if isinstance(val, list) else "value"] = val
+        modal._refresh(i, components, {})
+        await modal.on_submit(i)
+        self.assertTrue(i.response.send_message.call_args.kwargs["ephemeral"])
+        self.assertEqual(view.state.era, "new")
+        self.assertEqual(view.state.diff_min, 13.9)
+        await view.submit.callback(i)
+        self.assertEqual(draw.call_args.args[1]["era"], "new")
 
     async def test_throttle_cache_and_merge(self):
         r = Mock(status_code=200)
@@ -228,6 +225,89 @@ class Database(unittest.IsolatedAsyncioTestCase):
         with patch("maishift.request"):
             api.unlink(2)
         self.assertIsNone(api.load(2))
+
+    async def test_revoke_and_cache_lifetime(self):
+        import time
+
+        session = dict(
+            id="fixture",
+            access="a",
+            refresh="r",
+            expires=time.time() + 3600,
+            cached=0,
+            data=dict(version=26, records=[]),
+        )
+        api.save(4, session)
+        with patch("maishift.request", side_effect=api.Unavailable):
+            api.expire_records()
+            self.assertNotIn("data", api.load(4))
+        for status, error, delete in [
+            (401, {"code": "invalid_api_key"}, False),
+            (401, {"code": "invalid_token"}, True),
+            (400, "invalid_grant", True),
+        ]:
+            response = Mock(status_code=status)
+            response.json.return_value = {"error": error}
+            api.save(4, dict(session, expires=0 if status == 400 else session["expires"]))
+            with (
+                patch.dict(os.environ, MAISHIFT_API_KEY="test"),
+                patch("requests.request", return_value=response),
+            ):
+                with self.assertRaises(ValueError):
+                    api.player(4)
+            self.assertEqual(api.load(4) is None, delete)
+        api.save(4, session)
+        with patch("maishift.request", side_effect=api.Revoked):
+            api.expire_records()
+        self.assertIsNone(api.load(4))
+
+    async def test_rating_commands(self):
+        import bot
+        import rating_ui
+
+        index = SongLookup([SONG], [])
+        self.assertEqual(rating_ui.choose(index, "Title", "", 13.1)[2], 141)
+        with patch.object(bot, "_song_lookup", index):
+            i = Mock()
+            i.user.id = 3
+            i.response = AsyncMock()
+            i.edit_original_response = AsyncMock()
+            cmd = bot.tree.get_command("레이팅계산")
+            self.assertTrue(cmd.parameters[0].autocomplete)
+            await cmd.callback(i, constant=14.8)
+            self.assertTrue(i.response.defer.call_args.kwargs["ephemeral"])
+            view = i.edit_original_response.call_args.kwargs["view"]
+            await view.next.callback(i)
+            self.assertEqual(view.page, 1)
+            exact = bot.tree.get_command("딱코계산")
+            await exact.callback(i, 16000)
+            self.assertIn("연동", i.edit_original_response.call_args.kwargs["content"])
+            db.save_cache("songs", dict(region="intl", version=26, songs=[REMOTE]))
+            fixture = dict(version=26, rating=0, records=[], best=dict(new=[], old=[]))
+            with patch("maishift.player", return_value=fixture) as get:
+                await exact.callback(i, 333)
+                get.assert_called_once()
+                self.assertIn("최종 333", i.edit_original_response.call_args.kwargs["embed"].fields[0].name)
+            await bot.randsong.callback(i, True)
+            self.assertIsInstance(i.response.send_modal.call_args.args[0], SongModal)
+
+    async def test_icons_and_links(self):
+        import bot
+
+        for kind, icon in [("dx", bot.DX_ICON), ("std", bot.STD_ICON)]:
+            with patch.object(bot, "_emoji_ids", None):
+                self.assertIn(icon, bot.make_song_embed(SONG, dict(SHEET, type=kind), None).title)
+            with patch.object(bot, "_emoji_ids", set()):
+                self.assertEqual(bot.get_type_icon(kind), "DX" if kind == "dx" else "ST")
+        sheet = dict(
+            SHEET,
+            notesUrl="https://mai-notes.com/",
+            external="https://www.youtube.com/results?search_query=test",
+        )
+        args = dict(user_id=1, current_chart=SONG, current_p1_sheet=sheet, current_p2_sheet=None)
+        for view in [bot.SongResultView(**args), bot.RandomSongResultView(results=[SONG], **args)]:
+            links = {b.label: b.url for b in view.children if b.url}
+            self.assertEqual(links, {"채보영상": sheet["external"]})
 
     async def test_notification_commands_and_restart(self):
         with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
@@ -305,6 +385,21 @@ class Statistics(unittest.IsolatedAsyncioTestCase):
             (5, 7),
         )
 
+    def test_sample_and_mean(self):
+        value, n, estimated = stats.estimate(
+            [(15500, 15750), (15750, 16000)], [(5, 5), (10, 30)], 15740, 15990
+        )
+        self.assertEqual(n, 50)
+        self.assertNotEqual(n, estimated)
+        self.assertTrue(0 < value < 100)
+        self.assertIsNone(stats.estimate([(15500, 15750), (15750, 16000)], [(5, 5), None], 15740, 15990))
+        rows = [(SONG, SHEET, x, False, n, n) for x, n in [(0, 100), (100, 5), (None, None)]]
+        result = stats.Result("", "", rows)
+        self.assertEqual(result.average, 50)
+        self.assertIn("50.00%", ui.distribution_embed(result, 0).footer.text)
+        with Image.open(BytesIO(art.list_page(result, 0)[0])) as image:
+            self.assertEqual(image.getpixel((1100, 265)), ImageColor.getrgb(art.MEAN))
+
     async def test_checked_rows_and_paging(self):
         charts = [dict(SONG, title=str(i), sheets=[dict(SHEET, chartId=i)]) for i in range(19)]
         payload = dict(
@@ -353,7 +448,13 @@ class Rendering(unittest.TestCase):
             raw = art.note_image(dict(SONG, title="긴 제목 曲名 ★" * 35), dict(SHEET, noteCounts=counts))
             with Image.open(BytesIO(raw)) as im:
                 for x in art.EDGES:
-                    self.assertEqual(im.getpixel((x, 792)), (69, 88, 119))
+                    self.assertEqual(im.getpixel((x, 792)), ImageColor.getrgb(art.LINE))
                 if missing:
                     y = 442 + list(counts).index(missing) * 88
-                    self.assertEqual(len(im.crop((222, y, 337, y + 48)).getcolors()), 2)
+                    xs = [
+                        x
+                        for x in range(214, 350)
+                        if im.getpixel((x, y + 27)) == ImageColor.getrgb("#91858d")
+                    ]
+                    self.assertTrue(2 <= len(xs) <= 8)
+                    self.assertEqual(max(xs) - min(xs) + 1, len(xs))

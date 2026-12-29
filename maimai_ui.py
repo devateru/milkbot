@@ -12,8 +12,8 @@ import maishift
 
 
 def distribution_embed(result, page):
-    embed = discord.Embed(title="달성률 분포", description=result.header, color=0x50D8BF)
-    for song, s, ratio, checked in result.rows[page * 10 : page * 10 + 10]:
+    embed = discord.Embed(title="달성률 분포", description=result.header, color=0xFA957E)
+    for song, s, ratio, checked, _, _ in result.rows[page * 10 : page * 10 + 10]:
         n = round((ratio or 0) * 12 / 100)
         bar = "█" * n + "░" * (12 - n)
         title = discord.utils.escape_markdown(song["title"])[:170]
@@ -24,7 +24,8 @@ def distribution_embed(result, page):
         )
     pages = (len(result.rows) + 9) // 10
     embed.set_footer(
-        text=f"{page + 1} / {pages}  ·  {maishift.NOTICE}" + ("\n" + result.note if result.note else "")
+        text=f"{page + 1} / {pages}  ·  전체 평균 졸업률 {stats.ratio_label(result.average)}\n{maishift.NOTICE}"
+        + ("\n" + result.note if result.note else "")
     )
     return embed
 
@@ -200,7 +201,8 @@ def register(tree, index, ready):
             return
         await i.response.send_message(
             "마이시프트에서 인증한 다음 확인 번호를 입력하세요. 링크와 번호를 공유하지 마세요.\n"
-            + maishift.NOTICE,
+            "레이팅 계산과 개인 기록 비교에 사용합니다. 인증 정보와 기록은 암호화하며 기록은 약 하루 보관합니다. "
+            "/마이시프트 해제로 삭제할 수 있습니다.\n" + maishift.NOTICE,
             view=Link(i.user.id),
             ephemeral=True,
         )

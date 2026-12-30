@@ -1,7 +1,9 @@
 """Private rating projections, paged directly from the local snapshot."""
 
 import asyncio
+from bisect import bisect_right
 from decimal import Decimal
+from itertools import groupby
 import threading
 
 import discord
@@ -159,6 +161,19 @@ def rating_pages(level, song=None, sheet=None, player=None):
     return pages
 
 
+def score_goal(move):
+    if move.ap:
+        return pct(move.score) + " AP"
+    if move.score == calc.CAP:
+        return pct(move.score) + " ↑"
+    steps = calc.steps(move.chart.level)
+    next_index = bisect_right(steps, (move.score, move.value))
+    upper = min(move.chart.ceiling, steps[next_index][0] - 1 if next_index < len(steps) else calc.CAP)
+    if upper == move.score:
+        return pct(move.score)
+    return f"{pct(move.score)[:-1]}~{pct(upper)}"
+
+
 def combination(search, path):
     player = search.player
     # Display updates first. Regrouping fresh charts changes which play replaces each cutoff.
@@ -178,21 +193,27 @@ def combination(search, path):
         m = group[0]
         c = m.chart
         record = player.records.get(c.id) if c.id in player.best[c.era] else None
-        ap = " AP" if m.ap else ""
         if record:
-            goal = "AP" if m.ap and record["achievement"] >= m.score else pct(m.score) + ap
+            goal = "AP" if m.ap and record["achievement"] >= m.score else score_goal(m)
             label = (
                 f"갱신 · {c.title[:160]} · {c.label} {c.level / 10:.1f}\n"
                 f"{pct(record['achievement'])} → {goal}"
             )
         else:
-            label = f"{ERA[c.era]} {c.level / 10:.1f} {pct(m.score)}{ap}"
+            label = f"{ERA[c.era]} {c.level / 10:.1f} {score_goal(m)}"
             if len(group) > 1:
                 label += f" × {len(group)}"
-        played.extend(group)
-        updated = player.total(played)
-        lines.append(f"{label} (+{updated - total})")
-        total = updated
+        gains = []
+        for move in group:
+            played.append(move)
+            updated = player.total(played)
+            gains.append(updated - total)
+            total = updated
+        parts = []
+        for gain, runs in groupby(gains):
+            count = len(list(runs))
+            parts.append(f"+{gain}" + (f" × {count}" if count > 1 else ""))
+        lines.append(f"{label} ({', '.join(parts)})")
     return lines
 
 
@@ -207,6 +228,7 @@ def combo_pages(search):
         description += "\n" + warning
     if search.results and p.total(search.results[0]) > search.target:
         description += "\n" + ("최소 초과" if search.status == "탐색 완료" else "확인된 초과 후보")
+        description += f" {p.total(search.results[0])}"
     if not search.results and search.target > p.current:
         description += "\n확인된 조합이 없습니다."
     pages = []
@@ -220,8 +242,13 @@ def combo_pages(search):
 
     page = new()
     search.ap_pages = {}
-    for n, path in enumerate(search.results, 1):
-        title = f"조합 {n} · {len(path)}회 · 최종 {p.total(path)}"
+    def priority(path):
+        # An all-SSS+ path precedes every path that needs a lower score.
+        scores = sorted(-m.score for m in path)
+        return scores[-1], len(path), scores, sum(m.ap for m in path)
+
+    for n, path in enumerate(sorted(search.results, key=priority), 1):
+        title = f"조합 {n} · {len(path)}회"
         chunks = [""]
         for line in combination(search, path):
             if len(chunks[-1]) + len(line) > 960:
@@ -333,13 +360,16 @@ class ComboPager(Pager):
         await self.adjust(i, 1)
 
 
-async def show_combos(i, player, target, max_ap, busy, *, private=True, update=False):
+async def show_combos(i, player, target, max_ap, busy, *, private=False, update=False):
     search = calc.Search(player, target, max_ap)
     view = Cancel(i.user.id)
     edit = i.edit_original_response
     pending = f"AP 최대 {max_ap}개 · 기록 조합 탐색 대기 중…"
     if update:
         await i.response.edit_message(content=pending, embed=None, view=view)
+    elif private:
+        progress = await ui.private_reply(i, pending, view=view)
+        edit = progress.edit
     else:
         await edit(content=pending, embed=None, view=view)
     try:
@@ -359,11 +389,8 @@ async def show_combos(i, player, target, max_ap, busy, *, private=True, update=F
         view.event.set()
         view.stop()
     pager = ComboPager(pages, search, busy, i.user.id)
-    if update or private:
-        await edit(content=None, embed=pages[0], view=pager)
-        return True
-    else:
-        await ui.result(i, embed=pages[0], view=pager)
+    await edit(content=None, embed=pages[0], view=pager)
+    return True
 
 
 def register(tree, index, autocomplete):
@@ -432,7 +459,7 @@ def register(tree, index, autocomplete):
         user: discord.User | None = None,
         handle: str = "",
     ):
-        await ui.start(i)
+        await ui.start(i, public=True)
         try:
             data, private = await asyncio.to_thread(
                 maishift.shareable_player, i.user.id, user, handle
@@ -443,9 +470,10 @@ def register(tree, index, autocomplete):
                 raise ui.Problem("현재 레이팅 정보가 없습니다.")
             if data["rating"] >= target and not data.get("stale"):
                 label = f"@{data['handle']} · " if data.get("handle") else ""
-                return await ui.result(i, private=private,
-                    content=f"{label}이미 달성했습니다. 현재 {data['rating']} · 목표 {target}\n{maishift.NOTICE}"
-                )
+                message = f"{label}이미 달성했습니다. 현재 {data['rating']} · 목표 {target}\n{maishift.NOTICE}"
+                if private:
+                    return await ui.private_reply(i, message)
+                return await i.edit_original_response(content=message, allowed_mentions=discord.AllowedMentions.none())
             if index() is None:
                 raise ui.Problem("곡 데이터를 준비 중입니다.")
             current = await asyncio.to_thread(maishift.current_index, index(), data)
@@ -454,4 +482,4 @@ def register(tree, index, autocomplete):
         except ui.Problem as e:
             await ui.failure(i,e)
         except ValueError as e:
-            await i.edit_original_response(content=str(e), view=None)
+            await ui.private_reply(i, str(e))

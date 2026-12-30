@@ -61,10 +61,19 @@ def trace(line):
         events.append(redact(line)[:180])
 
 
-async def start(i):
+async def start(i, *, public=False):
     begin(i)
-    i.extras["progress"] = True
-    await i.response.defer(thinking=True, ephemeral=True)
+    i.extras["progress"] = not public
+    i.extras["public_pending"] = public
+    await i.response.defer(thinking=True, ephemeral=not public)
+
+
+async def private_reply(i, content, **kwargs):
+    # Resolve the public defer before sending anything sensitive.
+    if i.extras.pop("public_pending", False):
+        await i.edit_original_response(content="처리 중…", embed=None, view=None)
+        await i.delete_original_response()
+    return await i.followup.send(content, ephemeral=True, wait=True, **kwargs)
 
 
 async def result(i, *, private=False, **kwargs):
@@ -223,4 +232,4 @@ async def failure(i, error, *, button=None, message=None):
         await i.response.send_message(message, view=view, ephemeral=True)
         view.origin = await i.original_response()
     else:
-        view.origin = await i.followup.send(message, view=view, ephemeral=True, wait=True)
+        view.origin = await private_reply(i, message, view=view)

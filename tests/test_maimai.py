@@ -579,7 +579,7 @@ class Database(unittest.IsolatedAsyncioTestCase):
             self.assertIn("@example", embed.description)
             self.assertIn("B15 편입", embed.description)
             await commands[2].callback(i, 320, handle="example")
-            reply = i.followup.send.call_args.kwargs
+            reply = i.edit_original_response.call_args.kwargs
             self.assertIn("@example", reply["embed"].title)
             self.assertIn("(+1)", reply["embed"].fields[0].value)
             await reply["view"].plus.callback(i)
@@ -614,21 +614,28 @@ class Database(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(view.page, 1)
             exact = bot.tree.get_command("딱코계산")
             await exact.callback(i, 16000)
-            self.assertIn("연동", i.edit_original_response.call_args.kwargs["content"])
+            self.assertIn("연동", i.followup.send.call_args.args[0])
+            self.assertTrue(i.followup.send.call_args.kwargs["ephemeral"])
             db.save_cache("songs", dict(region="intl", version=26, songs=[REMOTE]))
             fixture = dict(version=26, rating=0, records=[], best=dict(new=[], old=[]))
             with patch("maishift.player", return_value=fixture) as get:
                 await exact.callback(i, 333)
                 get.assert_called_once()
-                self.assertIn("최종 333", i.edit_original_response.call_args.kwargs["embed"].fields[0].name)
+                self.assertTrue(i.followup.send.call_args.kwargs["ephemeral"])
+                private = i.followup.send.return_value.edit.call_args.kwargs["embed"]
+                self.assertEqual(private.fields[0].name, "조합 1 · 1회")
             with (
                 patch("maishift.load", return_value={"handle": "example"}),
                 patch("maishift.public_player", return_value=dict(fixture, handle="example")),
                 patch("maishift.player", side_effect=AssertionError),
             ):
+                i.followup.send.reset_mock()
+                i.delete_original_response.reset_mock()
                 await exact.callback(i, 333)
-                reply = i.followup.send.call_args.kwargs
-                self.assertFalse(reply["ephemeral"])
+                reply = i.edit_original_response.call_args.kwargs
+                i.response.defer.assert_called_with(thinking=True, ephemeral=False)
+                i.followup.send.assert_not_called()
+                i.delete_original_response.assert_not_called()
                 self.assertIn("@example", reply["embed"].title)
             await bot.randsong.callback(i, True)
             self.assertIsInstance(i.response.send_modal.call_args.args[0], SongModal)

@@ -720,7 +720,7 @@ async def autocomplete_song(
     private_channels=True,
 )
 async def gameplaza_live(interaction: discord.Interaction) -> None:
-    await ui.start(interaction)
+    await ui.start(interaction, public=True)
 
     try:
         statuses = await asyncio.to_thread(get_gameplaza_machine_statuses)
@@ -737,7 +737,7 @@ async def gameplaza_live(interaction: discord.Interaction) -> None:
     file = discord.File(thumbnail_board, filename="gameplaza_live.jpg")
     embed = build_gameplaza_live_embed(statuses, checked_at)
 
-    await ui.result(interaction, embed=embed, file=file)
+    await interaction.edit_original_response(embed=embed, attachments=[file])
 
 
 def _format_status(status: MachineStatus) -> str:

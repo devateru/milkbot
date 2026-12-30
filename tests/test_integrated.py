@@ -142,6 +142,23 @@ class Reports(unittest.IsolatedAsyncioTestCase):
         pages.private = False
         self.assertTrue(await pages.interaction_check(i))
 
+    async def test_live_board_keeps_original_command(self):
+        import bot
+
+        i = interaction()
+        with (
+            patch("bot.get_gameplaza_machine_statuses", return_value=[]),
+            patch("bot.build_gameplaza_thumbnail_board", return_value=BytesIO(b"board")),
+            patch("bot.build_gameplaza_live_embed", return_value=Mock()) as build,
+        ):
+            await bot.gameplaza_live.callback(i)
+        i.response.defer.assert_awaited_once_with(thinking=True, ephemeral=False)
+        reply = i.edit_original_response.call_args.kwargs
+        self.assertIs(reply["embed"], build.return_value)
+        self.assertEqual(reply["attachments"][0].filename, "gameplaza_live.jpg")
+        i.followup.send.assert_not_called()
+        i.delete_original_response.assert_not_called()
+
     async def test_unlinked_and_manual(self):
         import bot
 

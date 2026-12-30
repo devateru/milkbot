@@ -284,7 +284,7 @@ async def public_previews(index):
         payload = i.followup.send.call_args.kwargs
         preview("rating.png", payload["view"], payload["embed"])
         await cmd("딱코계산").callback(i, current + 2, handle=handle)
-        payload = i.followup.send.call_args.kwargs
+        payload = i.edit_original_response.call_args.kwargs
         preview("exact.png", payload["view"], payload["embed"])
 
 
@@ -398,7 +398,7 @@ async def integrated(index):
         await cmd("마이시프트").get_command("기록").callback(i, handle=handle)
         preview("09-public.png", None, i.followup.send.call_args.kwargs["embed"])
         await cmd("딱코계산").callback(i, current + 2, handle=handle)
-        payload = i.followup.send.call_args.kwargs
+        payload = i.edit_original_response.call_args.kwargs
         preview("10-exact.png", payload["view"], payload["embed"])
         i.command = cmd("딱코계산")
         i.data = {"options": [dict(name="목표레이팅", value=current + 2), dict(name="핸들", value=handle)]}

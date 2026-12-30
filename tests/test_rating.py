@@ -237,7 +237,8 @@ class Rating(unittest.TestCase):
             for path in search.results:
                 lines = ui.combination(search, path)
                 self.assertEqual(
-                    sum(int(re.search(r"\(\+(\d+)\)$", line)[1]) for line in lines),
+                    sum(int(gain) * int(count or 1) for line in lines
+                        for gain, count in re.findall(r"\+(\d+)(?: × (\d+))?", line.split("(")[-1])),
                     p.total(path) - p.current,
                 )
                 self.assertEqual(any(" AP" in line for line in lines), any(m.ap for m in path))
@@ -251,17 +252,31 @@ class Rating(unittest.TestCase):
         incomplete = calc.Search(p, p.current + 15).run(threading.Event(), budget=1)
         self.assertIn("일부", ui.combo_pages(incomplete)[0].description)
 
+    def test_goal_ranges_and_graduation_first(self):
+        a = calc.Chart(1, "old", 149, "A", "DX")
+        b = calc.Chart(2, "old", 149, "B", "DX")
+        low = calc.Move(a, 998760, 314)
+        self.assertEqual(ui.score_goal(low), "99.8760~99.9998%")
+        self.assertEqual(ui.score_goal(calc.Move(a, 999999, 318)), "99.9999%")
+        top = calc.Move(a, calc.CAP, 335)
+        self.assertEqual(ui.score_goal(top), "100.5000% ↑")
+        search = calc.Search(empty([a,b]), 335)
+        search.results = [(low,), (top, calc.Move(b,calc.CAP,335)), (top,)]
+        page = ui.combo_pages(search)[0]
+        self.assertEqual([f.name for f in page.fields], ["조합 1 · 1회", "조합 2 · 2회", "조합 3 · 1회"])
+        self.assertIn("99.8760",page.fields[2].value)
+
     def test_grouped_gain_changes_cutoff(self):
         p = example_player()
         moves = [calc.Move(calc.Chart(k, "new", 145, "A", "DX"), calc.CAP, 326) for k in (500, 501)]
         # The second new score displaces 316 rather than 315.
         self.assertEqual(p.total(moves) - p.current, 21)
         search = calc.Search(p, p.current + 21)
-        self.assertTrue(ui.combination(search, moves)[0].endswith("× 2 (+21)"))
+        self.assertTrue(ui.combination(search, moves)[0].endswith("× 2 (+11, +10)"))
         upgrade = calc.Move(p.charts[1], calc.CAP, 316, True)
         lines = ui.combination(search, moves + [upgrade])
         self.assertIn("→ AP (+1)", lines[0])
-        self.assertTrue(lines[1].endswith("× 2 (+20)"))
+        self.assertTrue(lines[1].endswith("× 2 (+10 × 2)"))
 
     def test_no_repeated_descriptions(self):
         pages = ui.rating_pages(145, player=example_player())

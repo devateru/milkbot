@@ -34,8 +34,8 @@ def automatic(data, era):
     n = 15 if era == "new" else 35
     ids = data["best"][era]
     records = {r["chartId"]: r for r in data["records"]}
-    if len(set(ids)) != n or any(i not in records or not records[i].get("ratingAccurate") for i in ids):
-        raise ValueError(f"B{n} 기록이 부족하거나 상수가 미확정입니다. 상수를 직접 입력하세요.")
+    if len(set(ids)) != n or any(not isinstance(records.get(i, {}).get("rating"), int) for i in ids):
+        raise ValueError(f"B{n} 기록이 부족합니다. 상수를 직접 입력하세요.")
     rating = min(records[i]["rating"] for i in ids)
     for level in range(10, 151):
         if chart_rating(level, CAP) >= rating:
@@ -224,9 +224,7 @@ def query(songs, data, options):
 def chart_label(s):
     kind = "ST" if s["type"] == "std" else s["type"].upper()
     diff = "Re:MASTER" if s["difficulty"] == "remaster" else s["difficulty"].upper()
-    return f"{kind} {diff} {s['internalLevelValue']:.1f}" + (
-        "?" if s.get("source") in ("estimated", "maishift") else ""
-    )
+    return f"{kind} {diff} {s['internalLevelValue']:.1f}"
 
 
 def ratio_label(ratio):

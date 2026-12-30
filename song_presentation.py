@@ -46,7 +46,7 @@ def format_song_constants(chart, selected_type):
                 continue
             constant = sheet.get('internalLevelValue')
             value = f'{constant:.1f}' if constant is not None else str(sheet.get('level') or '?')
-            values.append(value + ('?' if sheet.get('source') in ('estimated', 'maishift') else ''))
+            values.append(value)
         if values:
             lines.append(f"[{'DX' if type_ == 'dx' else 'ST'}] " + ' / '.join(values))
     seen = set()

@@ -78,7 +78,6 @@ class Chart:
     title: str
     label: str
     ceiling: int = CAP
-    estimated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,7 +117,6 @@ def catalogue(songs, remote):
                 song["title"],
                 label,
                 ceiling,
-                s["internalLevelSource"] == "estimated",
             )
     return charts
 
@@ -157,13 +155,7 @@ class Player:
             ]
             if (
                 len(set(ids)) != len(ids)
-                or any(
-                    k not in self.records
-                    or charts[k].era != group
-                    or not self.records[k]["ratingAccurate"]
-                    or charts[k].estimated
-                    for k in ids
-                )
+                or any(k not in self.records or charts[k].era != group for k in ids)
                 or sorted((self.base[k] for k in ids), reverse=True) != [v for v, k in rows]
             ):
                 raise ValueError(f"B{n} 기록이 누락되었거나 상수·신구곡 분류가 일치하지 않습니다.")
@@ -207,7 +199,6 @@ class Search:
         self.results = []
         self.visited = 0
         self.status = "탐색 중"
-        self.excluded = False
 
     def run(self, cancel, seconds=10, budget=45000):
         p = self.player
@@ -228,9 +219,6 @@ class Search:
                 peak = rating(c.level, c.ceiling, ap, p.version)
                 maxima.append(peak)
                 if peak + (self.max_ap > 0 and not ap and p.version >= 25) <= max(cutoff, p.base.get(k, 0)):
-                    continue
-                if c.estimated or (old and not old["ratingAccurate"]):
-                    self.excluded = True
                     continue
                 key = (e, c.level, c.ceiling, k if old else None)
                 groups.setdefault(key, []).append(c)
@@ -340,6 +328,4 @@ class Search:
             self.status = "탐색 완료"
         except InterruptedError:
             self.status = "사용자 취소 · 일부 결과" if cancel.is_set() else "시간·메모리 한도 · 일부 결과"
-        if self.excluded:
-            self.status += " · 미확정 상수 제외"
         return self

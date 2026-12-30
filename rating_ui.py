@@ -78,8 +78,6 @@ def rating_pages(level, song=None, sheet=None, player=None):
         if (sheet.get("noteCounts") or {}).get("break") == 0:
             ceiling = 1000000
         lines.append(ERA[sheet["era"]])
-        if sheet.get("source") in ("estimated", "maishift"):
-            lines.append("추정 상수 기준")
         if player:
             c = player.charts.get(sheet.get("chartId"))
             if not c or c.level != level or c.era != sheet["era"]:

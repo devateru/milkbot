@@ -43,6 +43,20 @@ class Rating(unittest.TestCase):
         self.assertEqual(fields[1].name, "SSS · Rating 313-314 (323)")
         self.assertIn("100.4999% → 323 (역보더)", fields[1].value)
 
+    def test_constant_source_does_not_block_verified_rating(self):
+        chart = dict(id=1, difficulty="MASTER", internalLevel=148, internalLevelSource="estimated")
+        song = dict(type="DX", title="Test", version=26, charts=[chart])
+        charts = calc.catalogue([], dict(region="intl", version=26, songs=[song]))
+        record = dict(
+            chartId=1, combo="PLAYED", internalLevel=148, achievement=1000000, rating=319, ratingAccurate=False
+        )
+        data = dict(version=26, rating=319, records=[record], best=dict(new=[1], old=[]))
+        player = calc.Player(data, charts, 26)
+        self.assertTrue(calc.Search(player, 320).run(threading.Event()).results)
+        record["rating"] = 318
+        with self.assertRaises(ValueError):
+            calc.Player(data, charts, 26)
+
     def test_minimum_ticks(self):
         for level in range(10, 151):
             prev = -1

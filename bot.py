@@ -303,10 +303,7 @@ def format_chart(sheet: dict) -> str:
     if internal_level is None:
         return difficulty_name
 
-    return (
-        f"{difficulty_name} "
-        f"{internal_level:.1f}" + ("?" if sheet.get("source") in ("estimated", "maishift") else "")
-    )
+    return f"{difficulty_name} {internal_level:.1f}"
 
 
 # =========================================================

@@ -223,7 +223,6 @@ def merge(songs, shift, manifest, prior):
                         internalLevelValue=c["internalLevel"] / 10,
                         internalLevel=f"{c['internalLevel'] / 10:.1f}",
                         level=c["level"],
-                        source=c["internalLevelSource"],
                         ko=remote["titleTranslations"].get("ko", ""),
                         version=VERSIONS[remote["version"]],
                         regions={"intl": True},
@@ -274,7 +273,9 @@ def _changes(db, catalog, prior):
         if sid in songs and songs[sid] != json.loads(data):
             modified.add(sid)
     for sid, kind, diff, data in db.execute("SELECT song,kind,diff,data FROM sheets"):
-        if sid in songs and sheets.get((sid, kind, diff)) != json.loads(data):
+        old = json.loads(data)
+        old.pop("source", None)  # Legacy constant provenance is not a chart change.
+        if sid in songs and sheets.get((sid, kind, diff)) != old:
             modified.add(sid)
     added = sheets.keys() - prior.keys()
     modified.update(sid for sid, _, _ in added if sid in existing)

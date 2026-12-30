@@ -280,7 +280,8 @@ class Database(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(api.load(4))
 
     async def test_rating_commands(self):
-        import bot
+        with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
+            import bot
         import rating_ui
 
         index = SongLookup([SONG], [])
@@ -361,6 +362,8 @@ class Database(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(values["수정된 곡 정보"], "1곡")
             self.assertTrue(bot._song_lookup.autocomplete("곡제목"))
             self.assertTrue(bot._song_lookup.autocomplete("별명테스트"))
+            with db.connect() as conn:
+                conn.execute("UPDATE sheets SET data=json_set(data, '$.source', 'estimated')")
             self.assertEqual(db.refresh(force=True, report=True)["modified"], 0)
             with closing(sqlite3.connect(str(db.DB) + ".lock")) as lock:
                 lock.execute("BEGIN IMMEDIATE")
@@ -401,6 +404,20 @@ class Database(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(report["modified"], 2)
             self.assertEqual(db.refresh(report=True)["modified"], 0)
 
+    async def test_constant_source_does_not_change_labels(self):
+        with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
+            import bot
+        import rating_ui
+
+        for source in ("estimated", "maishift"):
+            sheet = dict(SHEET, source=source)
+            song = dict(SONG, sheets=[sheet])
+            self.assertEqual(stats.chart_label(sheet), "DX MASTER 14.1")
+            embed = bot.make_song_embed(song, sheet, None)
+            self.assertNotIn("14.1?", str(embed.to_dict()))
+            page = rating_ui.rating_pages(141, song, sheet)[0]
+            self.assertNotIn("추정", str(page.to_dict()))
+
     async def test_notification_commands_and_restart(self):
         with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
             import bot
@@ -438,7 +455,7 @@ class Statistics(unittest.IsolatedAsyncioTestCase):
             rating=15740,
             best=dict(new=list(range(15)), old=list(range(15, 50))),
             records=[
-                dict(chartId=i, ratingAccurate=True, rating=312 if i < 15 else 318) for i in range(50)
+                dict(chartId=i, ratingAccurate=False, rating=312 if i < 15 else 318) for i in range(50)
             ],
         )
         self.assertEqual(

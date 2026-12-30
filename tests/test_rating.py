@@ -20,6 +20,16 @@ def empty(charts, version=26):
 
 
 class Rating(unittest.TestCase):
+    def test_d_descends_across_pages_after_c(self):
+        for level in (10, 139, 148, 150):
+            fields = [f for page in ui.rating_pages(level) for f in page.fields]
+            start = next(i for i, f in enumerate(fields) if f.name.startswith("D ·"))
+            self.assertTrue(fields[start - 1].name.startswith("C ·"))
+            lines = [line for f in fields[start:] for line in f.value.splitlines()]
+            expected = [f"{ui.pct(a)} → {v}" for a, v in reversed(calc.steps(level)) if a < 500000]
+            self.assertEqual(lines, expected)
+            self.assertEqual(lines[-1], "0.0000% → 0")
+
     def test_borders(self):
         self.assertEqual(
             [calc.rating(148, s) for s in (970000, 980000, 990000, 995000, 1000000, 1005000)],

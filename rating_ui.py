@@ -132,15 +132,18 @@ def rating_pages(level, song=None, sheet=None, player=None):
         rows = groups.get(name, [])
         if not rows:
             continue
+        if name == "D":
+            rows.reverse()
         values = [entry(a, v) for a, v in rows]
         if rows[-1][0] == ceiling and (not player or player.version >= 25):
             values.append(
                 "AP 보너스 이미 반영됨" if ap else entry(ceiling, calc.rating(level, ceiling, True), True)
             )
         for start in range(0, len(values), 12):
+            summary = rows[start : start + 12][::-1] if name == "D" else rows
             fields.append(
                 (
-                    f"{name} · Rating {score_ranges(rows)}" + (" (계속)" if start else ""),
+                    f"{name} · Rating {score_ranges(summary)}" + (" (계속)" if start else ""),
                     "\n".join(values[start : start + 12]),
                 )
             )

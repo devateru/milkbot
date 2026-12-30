@@ -39,9 +39,9 @@ def automatic(data, era):
         raise ValueError(f"B{n} 기록이 부족합니다. 상수를 직접 입력하세요.")
     rating = min(records[i]["rating"] for i in ids)
     for level in range(10, 151):
-        if chart_rating(level, CAP) >= rating:
-            base = level // 10 * 10
-            return base + 1, base + 6
+        # Matching the current cutoff does not increase the player's total.
+        if chart_rating(level, CAP) > rating:
+            return level, level + 6
     raise ValueError("해당 레이팅에 대응하는 상수가 없습니다. 직접 입력하세요.")
 
 
@@ -219,16 +219,16 @@ def query(songs, data, options, *, preset=False, include_updated=False):
 
     label = (
         "상수 " + span(ranges["new"])
-        if len(ranges) == 2 and ranges["new"] == ranges["old"]
+        if not preset and len(ranges) == 2 and ranges["new"] == ranges["old"]
         else " · ".join(ERAS[e] + " " + span(r) for e, r in ranges.items())
     )
     header = f"{label} │ 레이팅 {low}~{high} 미만 │ ≥ {sort}"
     if note == SINGLE:
         header += f"\n적용 레이팅 {parts[0][0]}~{parts[0][1]}"
     if preset:
-        header += "\n졸업 제외 · 갱신 " + ("포함" if include_updated else "제외")
+        header += "\n달성 제외" + (" · 갱신 포함" if include_updated else "")
     else:
-        header += "\n졸업 포함 · 갱신 포함"
+        header += "\n달성 포함"
     source = "maishift 데이터"
     if note == APPROX:
         partial = [

@@ -115,9 +115,20 @@ async def distribute(i, index, *values, user=None, handle="", include_updated=Fa
         auto = not values
         explicit = bool(user or handle)
         data = None
+        private = False
         if auto or explicit or not all(values[:3]) or personal_defaults:
             lookup = maishift.compatible_player if auto else maishift.target_player
-            data = await asyncio.to_thread(lookup, i.user.id, user, handle)
+            if not explicit:
+                session = await asyncio.to_thread(maishift.load, i.user.id)
+                handle = (session or {}).get("handle") or ""
+            try:
+                data = await asyncio.to_thread(lookup, i.user.id, user, handle)
+            except ValueError as exc:
+                if explicit or not handle or str(exc) != maishift.NO_PUBLIC:
+                    raise
+                handle = ""
+                data = await asyncio.to_thread(lookup, i.user.id)
+            private = bool(data and not (user or handle))
         if (auto or personal_defaults) and not data:
             raise ValueError(stats.MANUAL)
         if auto:
@@ -126,7 +137,6 @@ async def distribute(i, index, *values, user=None, handle="", include_updated=Fa
         result = await asyncio.to_thread(
             stats.query, index.songs, data, options, preset=auto, include_updated=include_updated
         )
-        private = not explicit and bool(data or personal_defaults)
         view = Pages(result, i.user.id, private)
         await ui.result(i, embed=view.embed(), view=view, private=private)
     except ui.Problem as e:
@@ -245,7 +255,11 @@ def register(tree, index, ready):
             return await i.response.send_message(maishift.ONE_TARGET, ephemeral=True)
         if options:
             try:
-                data = await asyncio.to_thread(maishift.cached_player, i.user.id, user, handle)
+                cached_handle = handle
+                if not (user or handle):
+                    session = await asyncio.to_thread(maishift.load, i.user.id)
+                    cached_handle = (session or {}).get("handle") or ""
+                data = await asyncio.to_thread(maishift.cached_player, i.user.id, user, cached_handle)
             except ui.Problem as e:
                 return await ui.failure(i, e)
             except ValueError as e:

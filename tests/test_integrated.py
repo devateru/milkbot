@@ -132,6 +132,7 @@ class Reports(unittest.IsolatedAsyncioTestCase):
             await v.note_scores.callback(i)
         i.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
         i.followup.send.assert_awaited_once()
+        self.assertNotIn("content", i.followup.send.call_args.kwargs)
         self.assertFalse(i.followup.send.call_args.kwargs["ephemeral"])
         i.delete_original_response.assert_awaited_once()
         i.response.edit_message.assert_not_called()
@@ -146,7 +147,7 @@ class Reports(unittest.IsolatedAsyncioTestCase):
 
         i = interaction()
         index = Mock(songs=[dict(SONG, sheets=[dict(SHEET, chartId=1)])])
-        with patch.object(bot, "_song_lookup", index), patch("maishift.player", return_value=None):
+        with patch.object(bot, "_song_lookup", index), patch("maishift.load", return_value=None), patch("maishift.player", return_value=None):
             await bot.tree.get_command("달성률분포").callback(i)
         i.response.send_message.assert_not_called()
         i.followup.send.assert_awaited_once_with(stats.MANUAL, ephemeral=True)
@@ -293,6 +294,7 @@ class Freshness(unittest.TestCase):
         ):
             self.assertIsNone(art.cover("../" + name))
             self.assertIsNone(art.cover("b" * 64 + ".png"))
+            os.environ["MAIMAI_ALLOWED_COVERS"] = "*"
             with ThreadPoolExecutor(4) as pool:
                 pics = list(pool.map(art.cover, [name] * 8))
             get.assert_called_once()

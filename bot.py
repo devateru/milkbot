@@ -616,7 +616,7 @@ class SongResultView(ui.View):
                     return await i.followup.send(content="노트 수 데이터가 없습니다.", ephemeral=True)
                 raw = await asyncio.to_thread(art.note_image, chart, sheet)
                 files.append(discord.File(BytesIO(raw), filename=f"notes-{player}P.png"))
-        await ui.result(i, content="프레임 축은 TAP · BREAK TAP 기준입니다. 다른 노트는 판정별 감점만 참고하세요.", files=files)
+        await ui.result(i, files=files)
 
 
 class RandomSongResultView(SongResultView):

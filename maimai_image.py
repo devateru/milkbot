@@ -86,7 +86,8 @@ def cover_url(name):
 
 
 def cover(name):
-    if not cover_url(name) or name not in os.getenv("MAIMAI_ALLOWED_COVERS", "").split(","):
+    allowed = os.getenv("MAIMAI_ALLOWED_COVERS", "").strip()
+    if not cover_url(name) or (allowed != "*" and name not in allowed.split(",")):
         return None
     with _cover_locks[hash(name) % len(_cover_locks)]:
         return _download(name, int(time.monotonic() // 1800))

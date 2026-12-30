@@ -492,7 +492,10 @@ class Database(unittest.IsolatedAsyncioTestCase):
         i.user.id = 7
         api.save(43, dict(id="owner", handle="example"))
         db.save_cache("songs", dict(region="intl",version=26,songs=[REMOTE]))
-        song = dict(SONG, sheets=[dict(SHEET, chartId=51,era="old")])
+        song = dict(SONG, sheets=[
+            dict(SHEET, chartId=51, era="old", internalLevelValue=14.2),
+            dict(SHEET, chartId=52, era="new", difficulty="expert", internalLevelValue=14.0),
+        ])
         with (
             patch.object(bot, "_song_lookup", SongLookup([song], [])),
             patch("maishift.request", side_effect=[profile, records]),
@@ -504,8 +507,34 @@ class Database(unittest.IsolatedAsyncioTestCase):
             result = i.followup.send.call_args.kwargs["view"].result
             self.assertEqual(result.handle, "example")
             self.assertIn("15740~15990", result.header)
-            self.assertIn("13.1~13.6", result.header)
-            self.assertIn("14.1~14.6", result.header)
+            self.assertEqual(i.followup.send.await_count, 1)
+            self.assertIn("신곡 14.0~14.6 · 구곡 14.2~14.8", result.header)
+            self.assertIn("달성 제외", result.header)
+            self.assertEqual(len(result.rows), 2)
+
+    async def test_public_self_distribution(self):
+        import bot
+        data = dict(
+            rating=15794, version=26, handle="example",
+            best=dict(new=list(range(15)), old=list(range(15, 50))),
+            records=[dict(chartId=k, rating=312) for k in range(50)],
+        )
+        index = SongLookup([dict(SONG, sheets=[dict(SHEET, chartId=51, era="old")])], [])
+        with (
+            patch.object(bot, "_song_lookup", index),
+            patch("maishift.load", return_value={"handle": "example"}),
+            patch("maishift.compatible_player", return_value=data) as get,
+            patch("maishift.public", side_effect=[
+                dict(band={"from": a, "to": b}, charts=[]) for a,b in [(15750,16000),(16000,16050)]
+            ]),
+        ):
+            i = Mock(response=AsyncMock(), followup=AsyncMock(), edit_original_response=AsyncMock(), delete_original_response=AsyncMock())
+            await bot.tree.get_command("달성률분포").callback(i)
+            get.assert_called_once_with(i.user.id, None, "example")
+            reply = i.followup.send.call_args.kwargs
+            self.assertFalse(reply["ephemeral"])
+            self.assertFalse(reply["view"].private)
+            self.assertIn("신곡 14.0~14.6 · 구곡 14.0~14.6", reply["embed"].description)
 
     async def test_public_callbacks(self):
         with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
@@ -763,12 +792,12 @@ class Statistics(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(
-            stats.filters(data), ({"new": (131, 136), "old": (141, 146)}, 15740, 15990, "SSS+")
+            stats.filters(data), ({"new": (140, 146), "old": (142, 148)}, 15740, 15990, "SSS+")
         )
         data["best"]["old"].pop()
         with self.assertRaises(ValueError):
             stats.filters(data)
-        self.assertEqual(stats.filters(data, era="new")[0], {"new": (131, 136)})
+        self.assertEqual(stats.filters(data, era="new")[0], {"new": (140, 146)})
         self.assertEqual(stats.filters(None, "13.9~14.2", "15740", "15990")[0]["old"], (139, 142))
         for bad in ("14.11~15.0", "15.0~13.0"):
             with self.assertRaises(ValueError):

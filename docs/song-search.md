@@ -26,14 +26,15 @@
 Discord 앱의 공개 설명에 SEGA와 관계없는 비공식 봇임을 명시한다. 개별 결과에는 데이터 출처를 표시한다. [maishift 가이드](https://maimai.shiftpsh.com/developers), [OpenAPI](https://maimai.shiftpsh.com/api/v1/openapi.json), [개발자 약관](https://maimai.shiftpsh.com/developer-terms)을 확인한다. 비상업적 용도에만 사용한다.
 
 1. 플레이 기록을 동기화한 개발자 계정의 공개 프로필에서 설정 → 개발자 → 앱 등록을 진행한다. 앱 용도에 개인 기록 조회, 달성률 비교, 레이팅과 목표 조합 계산, 저장·삭제 방식을 명시한다.
-2. 서버 `.env`에 MAISHIFT_API_KEY를 추가한다. 이 키만 있어도 국제판 곡, 공용 통계와 공개 프로필 기록을 사용할 수 있다. 키가 없으면 arcade-songs 국제판과 mai-notes 링크만 갱신한다. 마이시프트 전용 통계와 번역을 생성하지 않는다.
+2. 서버 `.env`에 MAISHIFT_API_KEY를 추가한다. 이 키만 있어도 국제판 곡, 공용 통계와 공개 프로필 기록을 사용할 수 있다. 키가 없으면 기존 마이시프트 캐시를 유지한다. 초기 설치에서 키가 없으면 arcade-songs 국제판과 mai-notes 링크만 갱신한다. 마이시프트 전용 통계와 번역을 생성하지 않는다.
 3. OAuth에는 MAISHIFT_CLIENT_ID, MAISHIFT_REDIRECT_URI, MAISHIFT_TOKEN_KEY까지 필요하다. 토큰 키는 서버에서 `.venv/bin/python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`로 한 번 생성해 비공개로 보관한다. 기존 키를 바꾸면 저장 정보를 복호화할 수 없다. 환경 파일은 권한 600으로 제한한다.
 4. 등록한 HTTPS 콜백 URI(예 `https://bot.example.org/maishift/callback`)와 환경 변수 값을 일치시킨다. 쿼리 없는 전용 경로를 지정한다. TLS 프록시에서 해당 경로만 같은 경로의 `127.0.0.1:8765`로 전달한다. 콜백 경로의 액세스 로그, 쿼리 기록, 캐싱을 끈다. 외부 포트는 봇에서 직접 열지 않는다.
 5. 서버에서 `.venv/bin/python maimai_db.py`를 실행하고 환경 변경 후 서비스를 재시작한다. 인증은 Authorization Code + PKCE S256, 일회용 state, Discord 사용자와 브라우저 번호 확인을 거친다. 자동 포함되는 profile 외에 records, offline.access만 요청한다. 개인별 토큰 회전은 직렬화한다. 장기 미사용 또는 권한 만료 시 해제 후 다시 연결한다.
 
 ## 데이터와 갱신
 
-- `/곡db갱신`은 BOT_DEVELOPER_ID 사용자만 실행할 수 있다. 실행 상태와 결과는 본인에게만 보인다. 자동 갱신, CLI와 같은 잠금을 사용하며 갱신 직후 검색 목록을 다시 읽는다.
+- BOT_DEVELOPER_ID로 지정된 관리자가 봇과의 1:1 DM에 `m!곡db갱신`을 보내면 진행 메시지가 완료 또는 실패 안내로 바뀐다. 다른 사용자, 서버 채널, 그룹 DM에서는 응답하지 않는다. 자동 갱신, CLI와 같은 잠금을 사용하며 갱신 직후 검색 목록을 다시 읽는다.
+- 국제판 곡 요청은 연결 4초, 읽기 30초로 제한하고 일시적인 서버 오류에는 1초, 2초 간격으로 최대 두 번 더 시도한다. Retry-After가 더 길면 해당 시간을 우선하며 30초를 넘으면 이번 작업을 종료한다. 429 응답의 대기 시간은 공용 호출 제한에 반영한다. 인증 오류는 재시도하지 않는다. 정기 갱신 중 API 장애가 생기면 기존 DB와 마지막 성공 시각을 유지하고 다음 주기에 다시 시도한다.
 - 추가된 곡과 채보는 이전에 없던 ID와 채보 키(곡 ID, 유형, 난이도)로 센다. 수정된 곡 정보는 전후에 모두 존재하는 곡 중 곡 정보, 매핑, 채보 내용이나 구성이 바뀐 곡 수다. 여러 항목이 바뀌어도 한 곡으로 센다. 마이시프트 매핑은 국제판 채보 ID가 있는 채보 수다.
 
 - 봇과 같은 작업 디렉터리에서 `python -m pip install -r requirements.txt` 후 `python maimai_db.py`로 수동 갱신한다. 봇은 시작 시 SQLite를 만들고 마지막 갱신 시각을 매분 확인한다. 외부 CLI 갱신도 자동 반영한다. 주기와 TTL은 [.env.example](../.env.example)의 초 단위 설정을 사용한다.

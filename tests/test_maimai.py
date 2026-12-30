@@ -199,6 +199,82 @@ class Database(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(exc.exception.reason, reason)
                 self.assertNotIn("private", str(exc.exception))
 
+    def test_song_request_retry_limit_and_errors(self):
+        path = "v1/songs?region=intl"
+        with (
+            patch.dict(os.environ, MAISHIFT_API_KEY="secret_fixture"),
+            patch("maishift.pace") as pace,
+            patch("requests.request") as get,
+            patch("maishift.time.sleep") as sleep,
+            self.assertLogs(level="INFO") as logs,
+        ):
+            get.side_effect = [Mock(status_code=n, headers={}) for n in (502, 503, 504)]
+            with self.assertRaises(api.Unavailable) as error:
+                api.request(path, 10)
+            self.assertEqual(get.call_count, 3)
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2])
+            self.assertIn("외부 서버 오류 (HTTP 504)", error.exception.catalogue_message())
+            for status, category in [(401, "인증"), (403, "권한"), (429, "호출 한도"), (502, "외부 서버")]:
+                get.reset_mock()
+                sleep.reset_mock()
+                get.side_effect = [Mock(status_code=status, headers={"Retry-After": "90"})]
+                with self.assertRaises(api.Unavailable) as error:
+                    api.request(path, 10)
+                self.assertEqual(get.call_count, 1)
+                sleep.assert_not_called()
+                self.assertIn(category, error.exception.catalogue_message())
+            pace.assert_any_call(0, 90)
+            good = Mock(status_code=200)
+            good.json.return_value = {"region": "intl"}
+            get.side_effect = [Mock(status_code=503, headers={"Retry-After": "5"}), good]
+            self.assertEqual(api.request(path, 10), good.json.return_value)
+            sleep.assert_called_once_with(5)
+        self.assertNotIn("secret_fixture", str(logs.output))
+        self.assertIn("시도 3/3", str(logs.output))
+        self.assertEqual(api.retry_seconds("invalid"), 0)
+        with patch("maishift.time.time", return_value=0):
+            self.assertEqual(api.retry_seconds("Thu, 01 Jan 1970 00:00:05 GMT"), 5)
+
+    async def test_failed_scheduled_refresh_preserves_catalogue_and_waits(self):
+        with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
+            import bot
+
+        db.save_cache("songs", dict(region="intl", version=26, songs=[REMOTE]))
+        db.refresh()
+        db.alias_change("a", "별명테스트", 11)
+        save_preset(11, SongFilterView(11, None).state)
+        with db.connect() as conn:
+            conn.execute("UPDATE state SET value='1' WHERE key='updated'")
+
+        def snapshot():
+            with db.connect() as conn:
+                return [
+                    conn.execute("SELECT * FROM " + table).fetchall()
+                    for table in ("songs", "sheets", "cache", "aliases", "history", "presets", "state")
+                ]
+
+        before = snapshot()
+        with (
+            patch.dict(os.environ, MAISHIFT_API_KEY="test", MAISHIFT_SONG_TTL="0"),
+            patch("maishift.request", side_effect=api.Unavailable("hidden", reason="HTTP 502")) as get,
+            patch("maimai_db.get_data", return_value=([dict(SONG, title="changed")], 0)),
+            patch("maishift.configured", return_value=False),
+            patch.object(bot.client, "is_closed", side_effect=[False, False, True]),
+            patch.object(bot, "_song_lookup", None),
+            patch("asyncio.sleep", new_callable=AsyncMock),
+            self.assertLogs(level="WARNING") as logs,
+        ):
+            await bot.keep_song_lookup_updated()
+            get.assert_called_once()
+            self.assertIn("HTTP 502", str(logs.output))
+            self.assertNotIn("hidden", str(logs.output))
+            self.assertEqual(snapshot(), before)
+            self.assertTrue(bot._song_lookup.autocomplete("곡제목"))
+            self.assertEqual(bot._song_lookup.songs[0]["sheets"][0]["chartId"], 33)
+            with self.assertRaises(api.Unavailable):
+                db.refresh(force=True, report=True)
+            self.assertEqual(snapshot(), before)
+
     async def test_pkce_and_private_cache(self):
         with patch.dict(
             os.environ,
@@ -539,14 +615,31 @@ class Database(unittest.IsolatedAsyncioTestCase):
     async def test_admin_refresh(self):
         with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
             import bot
-        cmd = bot.tree.get_command("곡db갱신")
-        i = Mock(response=AsyncMock(), edit_original_response=AsyncMock())
-        i.user.id = bot.BOT_DEVELOPER_ID + 1
+        self.assertIsNone(bot.tree.get_command("곡db갱신"))
+        self.assertTrue(bot.client.intents.dm_messages)
+        channel = Mock(spec=bot.discord.DMChannel)
+        progress = Mock(edit=AsyncMock())
+        channel.send = AsyncMock(return_value=progress)
+        i = Mock(channel=channel, guild=None, content="m!곡db갱신")
+        i.author.bot = False
+        i.author.id = bot.BOT_DEVELOPER_ID + 1
+        i.author.create_dm = AsyncMock(return_value=channel)
         with patch("maimai_db.refresh") as run:
-            await cmd.callback(i)
+            await bot.on_message(i)
+            i.author.create_dm.assert_not_awaited()
+            i.author.id = bot.BOT_DEVELOPER_ID
+            for key, value in (
+                ("author", Mock(id=bot.BOT_DEVELOPER_ID, bot=True)),
+                ("guild", Mock()),
+                ("channel", Mock(spec=bot.discord.GroupChannel)),
+                ("channel", Mock(spec=bot.discord.DMChannel, id=43)),
+                ("content", "m!곡db갱신 extra"),
+                ("content", "m!곡검색"),
+            ):
+                with patch.object(i, key, value):
+                    await bot.on_message(i)
             run.assert_not_called()
-            self.assertTrue(i.response.send_message.call_args.kwargs["ephemeral"])
-        i.user.id = bot.BOT_DEVELOPER_ID
+            channel.send.assert_not_awaited()
         db.refresh()
         db.alias_change("a", "별명테스트", 11)
         manifest = Mock()
@@ -561,10 +654,10 @@ class Database(unittest.IsolatedAsyncioTestCase):
             patch.dict(os.environ, MAISHIFT_API_KEY="test"),
             patch("maishift.request", return_value=remote) as request,
         ):
-            await cmd.callback(i)
-            self.assertTrue(i.response.defer.call_args.kwargs["ephemeral"])
+            await bot.on_message(i)
+            channel.send.assert_awaited_once()
             request.assert_called_once_with("v1/songs?region=intl", 10)
-            embed = i.edit_original_response.call_args.kwargs["embed"]
+            embed = progress.edit.call_args.kwargs["embed"]
             values = {f.name: f.value for f in embed.fields}
             self.assertEqual(values["마이시프트 매핑"], "1개")
             self.assertEqual(values["수정된 곡 정보"], "1곡")
@@ -575,11 +668,11 @@ class Database(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.refresh(force=True, report=True)["modified"], 0)
             with closing(sqlite3.connect(str(db.DB) + ".lock")) as lock:
                 lock.execute("BEGIN IMMEDIATE")
-                await cmd.callback(i)
-                self.assertIn("사용 중", i.edit_original_response.call_args.kwargs["content"])
+                await bot.on_message(i)
+                self.assertIn("사용 중", progress.edit.call_args.kwargs["content"])
             with patch("maishift.request", side_effect=api.Unavailable("private")):
-                await cmd.callback(i)
-                content = i.edit_original_response.call_args.kwargs["content"]
+                await bot.on_message(i)
+                content = progress.edit.call_args.kwargs["content"]
                 self.assertIn("실패", content)
                 self.assertNotIn("private", content)
             with (

@@ -355,11 +355,14 @@ async def main():
             path = Path(tmp) / "preview.sqlite3"
             with maimai_db.connect() as source, closing(sqlite3.connect(path)) as dest:
                 source.backup(dest)
-            i = Mock(response=AsyncMock(), edit_original_response=AsyncMock())
-            i.user.id = bot.BOT_DEVELOPER_ID
+            progress = Mock(edit=AsyncMock())
+            message = Mock(guild=None, content="m!곡db갱신", channel=Mock(spec=discord.DMChannel))
+            message.author = Mock(id=bot.BOT_DEVELOPER_ID, bot=False)
+            message.author.create_dm = AsyncMock(return_value=message.channel)
+            message.channel.send = AsyncMock(return_value=progress)
             with patch.object(maimai_db, "DB", path), patch.object(bot, "_song_lookup", index):
-                await bot.refresh_catalogue.callback(i)
-            payload = i.edit_original_response.call_args.kwargs
+                await bot.on_message(message)
+            payload = progress.edit.call_args.kwargs
             if "embed" not in payload:
                 raise RuntimeError(payload["content"])
             preview("18-refresh.png", None, payload["embed"], sample=False)

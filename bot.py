@@ -79,28 +79,32 @@ def refresh_embed(result, elapsed):
     return embed
 
 
-@tree.command(name="곡db갱신", description="관리자 전용 · 국제판 곡과 채보 정보를 즉시 갱신합니다.")
-@app_commands.allowed_installs(guilds=True, users=True)
-@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-async def refresh_catalogue(i: discord.Interaction):
-    if i.user.id != BOT_DEVELOPER_ID:
-        return await i.response.send_message("봇 관리자만 사용할 수 있습니다.", ephemeral=True)
-    await i.response.defer(thinking=True, ephemeral=True)
+@client.event
+async def on_message(message: discord.Message):
+    if (
+        message.author.id != BOT_DEVELOPER_ID
+        or message.author.bot
+        or message.guild is not None
+        or not isinstance(message.channel, discord.DMChannel)
+        or message.content.strip() != "m!곡db갱신"
+    ):
+        return
+    # discord.py can synthesize a DMChannel for a guild-less message without recipients.
+    dm = await message.author.create_dm()
+    if dm.id != message.channel.id:
+        return
+    progress = await dm.send("곡 DB를 갱신하고 있습니다…")
     started = time.monotonic()
     try:
         result = await asyncio.to_thread(db.refresh, force=True, report=True)
     except sqlite3.OperationalError as exc:
         if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            return await i.edit_original_response(
+            return await progress.edit(
                 content="곡 DB가 갱신 중이거나 사용 중입니다. 잠시 후 다시 시도하세요."
             )
         reason = "SQLite 파일과 저장 공간을 확인하세요."
     except maishift.Unavailable as exc:
-        reason = (
-            f"마이시프트 곡 목록 요청 실패 ({exc.reason})."
-            if exc.reason
-            else "마이시프트 응답을 확인할 수 없습니다."
-        )
+        reason = exc.catalogue_message()
     except requests.RequestException:
         reason = "곡 데이터 서버에 연결하지 못했습니다."
     except (KeyError, TypeError, ValueError):
@@ -113,16 +117,20 @@ async def refresh_catalogue(i: discord.Interaction):
             await refresh_song_lookup()
         except Exception as exc:
             logging.warning("검색 목록 반영 실패 (%s)", type(exc).__name__)
-            return await i.edit_original_response(
+            return await progress.edit(
                 content="DB 갱신은 완료했지만 검색 목록 반영에 실패했습니다. 자동으로 다시 시도합니다."
             )
-        return await i.edit_original_response(embed=refresh_embed(result, time.monotonic() - started))
-    await i.edit_original_response(content=f"곡 DB 갱신 실패 · {reason} 기존 곡 목록을 유지했습니다.")
+        elapsed = time.monotonic() - started
+        logging.info("수동 곡 갱신 완료 · %d곡 · %.1f초", result["songs"], elapsed)
+        return await progress.edit(content=None, embed=refresh_embed(result, elapsed))
+    logging.warning("수동 곡 갱신 실패 · %s", reason)
+    await progress.edit(content=f"곡 DB 갱신 실패 · {reason} 기존 곡 목록을 유지했습니다.")
 
 
 async def keep_song_lookup_updated():
     seen = None
     cleanup = 0
+    next_attempt = 0
     interval = max(300, int(os.getenv("MAIMAI_REFRESH", 21600)))
     while not client.is_closed():
         maishift.expire_profiles()
@@ -136,14 +144,18 @@ async def keep_song_lookup_updated():
             with db.connect() as conn:
                 row = conn.execute("SELECT value FROM state WHERE key='updated'").fetchone()
             stamp = float(row[0]) if row else 0
-            if time.time() - stamp >= interval:
-                await asyncio.to_thread(db.refresh)
+            if time.time() - stamp >= interval and time.monotonic() >= next_attempt:
+                count, issues = await asyncio.to_thread(db.refresh)
+                logging.info("정기 곡 갱신 완료 · %d곡 · 매핑 확인 대상 %d건", count, issues)
                 with db.connect() as conn:
                     stamp = float(conn.execute("SELECT value FROM state WHERE key='updated'").fetchone()[0])
                 await refresh_song_lookup()
             elif seen != stamp:
                 await refresh_song_lookup()
             seen = stamp
+        except maishift.Unavailable as exc:
+            next_attempt = time.monotonic() + interval
+            logging.warning("정기 곡 갱신 실패 · %s 기존 목록 유지", exc.catalogue_message())
         except Exception as e:
             logging.warning("곡 갱신 실패 (%s), 기존 목록 유지", type(e).__name__)
             await asyncio.sleep(240 if _song_lookup else 0)

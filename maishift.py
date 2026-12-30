@@ -4,11 +4,14 @@ import base64
 from contextlib import closing, contextmanager
 import hashlib
 import json
+import logging
 import os
 import secrets
 import sqlite3
 import threading
 import time
+from email.utils import parsedate_to_datetime
+from math import ceil
 from urllib.parse import urlencode, quote, unquote, urlsplit
 
 from aiohttp import web
@@ -35,6 +38,22 @@ class Unavailable(ValueError):
         super().__init__(message)
         self.reason = reason
 
+    def catalogue_message(self):
+        # Never forward exception text, request headers or upstream response bodies.
+        reason = self.reason
+        if reason == "키 없음":
+            return "마이시프트 API 키가 설정되지 않았습니다."
+        if reason in ("HTTP 401", "HTTP 403"):
+            return f"마이시프트 인증 또는 권한 오류 ({reason}). API 키와 앱 상태를 확인하세요."
+        if reason in ("HTTP 429", "호출 제한"):
+            return f"마이시프트 호출 한도에 도달했습니다 ({reason}). 잠시 후 다시 시도하세요."
+        if reason and len(reason) == 8 and reason.startswith("HTTP ") and reason[5:].isdigit():
+            kind = "외부 서버 오류" if reason[5] == "5" else "요청 오류"
+            return f"마이시프트 {kind} ({reason})."
+        if reason in ("응답 시간 초과", "연결 또는 응답 형식 오류"):
+            return f"마이시프트 곡 목록 요청 실패 ({reason})."
+        return "마이시프트 곡 목록을 확인할 수 없습니다."
+
 
 class Revoked(ValueError):
     pass
@@ -58,8 +77,20 @@ def pace(cost, retry=0):
                 db.execute("REPLACE INTO state VALUES('next',?)", (str(now + debt + cost / 2),))
                 return
         if delay > 30:
-            raise Unavailable("마이시프트 요청 한도에 도달했습니다. 잠시 후 다시 시도하세요.")
+            raise Unavailable("마이시프트 요청 한도에 도달했습니다. 잠시 후 다시 시도하세요.", reason="호출 제한")
         time.sleep(delay)
+
+
+def retry_seconds(value):
+    if not isinstance(value, str) or not value:
+        return 0
+    try:
+        return int(value)
+    except ValueError:
+        try:
+            return ceil(parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            return 0
 
 
 def request(path, cost, token=None, form=None):
@@ -71,12 +102,16 @@ def request(path, cost, token=None, form=None):
         headers["Authorization"] = "Bearer " + token
     # Public profile and level queries can take over 40 seconds on a cold cache.
     timeout = 50 if path.startswith(("v1/profiles/", "v1/stats/level-charts?")) else 15
-    if path.startswith("v1/songs?"):
+    songs = path.startswith("v1/songs?")
+    if songs:
         timeout = 30
     failure = None
     with slots:
-        for attempt in range(3):
+        attempts = 1 if form else 3  # An OAuth code or refresh token may already be spent.
+        for attempt in range(attempts):
             pace(cost)
+            started = time.monotonic()
+            delay = 2**attempt
             try:
                 r = requests.request(
                     "POST" if form else "GET",
@@ -87,9 +122,20 @@ def request(path, cost, token=None, form=None):
                     allow_redirects=False,
                 )
                 failure = f"HTTP {r.status_code}"
+                if songs:
+                    logging.log(
+                        logging.INFO if r.status_code == 200 else logging.WARNING,
+                        "마이시프트 국제판 곡 목록 · 시도 %d/%d · %s · %.1f초",
+                        attempt + 1, attempts, failure, time.monotonic() - started,
+                    )
                 if r.status_code == 429:
-                    pace(0, max(2**attempt, int(r.headers.get("Retry-After", "1"))))
+                    delay = max(delay, retry_seconds(r.headers.get("Retry-After")))
+                    pace(0, delay)
+                    if delay > 30:
+                        break
                     continue
+                if songs and 400 <= r.status_code < 500:
+                    raise Unavailable("마이시프트 곡 목록을 요청할 수 없습니다.", reason=failure)
                 if path == "oauth/revoke" and r.status_code in (200, 204):
                     return {}
                 if r.status_code == 200:
@@ -108,13 +154,17 @@ def request(path, cost, token=None, form=None):
                         raise Revoked("마이시프트 인증이 만료되었거나 철회되었습니다. 다시 연동하세요.")
                 if r.status_code < 500:
                     raise ValueError("마이시프트 인증 또는 요청을 확인하세요. 만료 시 다시 연동하세요.")
+                delay = max(delay, retry_seconds(r.headers.get("Retry-After")))
+                if delay > 30:
+                    break
             except requests.Timeout:
                 failure = "응답 시간 초과"
             except (requests.RequestException, json.JSONDecodeError):
                 failure = "연결 또는 응답 형식 오류"
-            if form:  # never retry a potentially spent code or rotating refresh token
-                break
-            time.sleep(2**attempt)
+            if songs and not failure.startswith("HTTP "):
+                logging.warning("마이시프트 국제판 곡 목록 · 시도 %d/%d · %s", attempt + 1, attempts, failure)
+            if attempt + 1 < attempts:
+                time.sleep(delay)
     raise Unavailable("마이시프트에 연결하지 못했습니다. 잠시 후 다시 시도하세요.", reason=failure)
 
 
@@ -141,7 +191,7 @@ def public(path, cost, ttl, force=False, *, pending=None):
             elif "charts" not in result or "band" not in result:
                 raise Unavailable("통계 응답 오류")
         except (Unavailable, KeyError, TypeError) as exc:
-            if old is not None and not (force and pending is not None):
+            if old is not None and pending is None:
                 return old
             if isinstance(exc, Unavailable):
                 raise

@@ -292,7 +292,7 @@ def _changes(db, catalog, prior):
 
 
 def refresh(force=False, *, report=False):
-    from maishift import public
+    from maishift import public, Unavailable
 
     migrate()
     # SQLite releases this independent writer lock even after a killed CLI process.
@@ -314,12 +314,13 @@ def refresh(force=False, *, report=False):
                 shift = public(
                     "songs", 10, int(os.getenv("MAISHIFT_SONG_TTL", 43200)), force, pending=pending
                 )
-            except ValueError:
-                if force:
+            except Unavailable:
+                # Never publish a partial update over a working catalogue.
+                if force or previous:
                     raise
-                logging.warning("마이시프트 갱신 실패, 이전 매핑 사용")
-                if shift is None and any(v[0] for v in prior.values()):
-                    raise
+                logging.warning("마이시프트 갱신 실패, 초기 목록은 사용 가능한 자료로 구성")
+        elif not shift and any(v[0] for v in prior.values()):
+            raise Unavailable("마이시프트 API 키와 캐시를 확인하세요.", reason="키 없음")
         age, manifest = cache("manifest")
         if force or age >= int(os.getenv("MAI_NOTES_TTL", 86400)):
             try:

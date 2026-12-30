@@ -217,8 +217,6 @@ def query(songs, data, options):
             if low > a or high < b
         ]
         source += " 기반 추정치 (" + ", ".join(partial) + ")"
-    elif note == SINGLE:
-        source += f" · 실제 적용 {parts[0][0]}–{parts[0][1]}"
     handle = data.get("handle") if data and data.get("records") else ""
     return Result(header, note, results, handle or "", source)
 

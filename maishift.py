@@ -23,7 +23,7 @@ locks = [threading.Lock() for _ in range(32)]
 accounts = [threading.Lock() for _ in range(32)]
 slots = threading.BoundedSemaphore(3)
 pending = {}
-NOTICE = "maishift 데이터 · SEGA와 관계없는 비공식 봇"
+NOTICE = "maishift 데이터"
 
 
 class Unavailable(ValueError):

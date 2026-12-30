@@ -14,7 +14,7 @@
 
 ## 설치와 OAuth
 
-봇은 SEGA와 관계없는 비공식 앱이다. [maishift 가이드](https://maimai.shiftpsh.com/developers), [OpenAPI](https://maimai.shiftpsh.com/api/v1/openapi.json), [개발자 약관](https://maimai.shiftpsh.com/developer-terms)을 확인한다. 비상업적 용도에만 사용한다.
+Discord 앱의 공개 설명에 SEGA와 관계없는 비공식 봇임을 명시한다. 개별 결과에는 데이터 출처를 표시한다. [maishift 가이드](https://maimai.shiftpsh.com/developers), [OpenAPI](https://maimai.shiftpsh.com/api/v1/openapi.json), [개발자 약관](https://maimai.shiftpsh.com/developer-terms)을 확인한다. 비상업적 용도에만 사용한다.
 
 1. 플레이 기록을 동기화한 개발자 계정의 공개 프로필에서 설정 → 개발자 → 앱 등록을 진행한다. 앱 용도에 개인 기록 조회, 달성률 비교, 레이팅과 목표 조합 계산, 저장·삭제 방식을 명시한다.
 2. 서버 `.env`에 MAISHIFT_API_KEY를 추가한다. 이 키만 있어도 국제판 곡과 공용 통계를 사용할 수 있다. 키가 없으면 arcade-songs 국제판과 mai-notes 링크만 갱신한다. 마이시프트 전용 통계와 번역을 생성하지 않는다.
@@ -31,7 +31,7 @@
 - UTAGE는 현재 마이시프트 곡 API 유형에 없으므로 arcade-songs만 사용한다. [mai-notes 공개 목록](https://mai-notes.com/data/manifest.json)에서 채보 보유 여부, 유형, 난이도, 노트 수와 UUID를 검증한다. 채보 원문과 음원은 요청하지 않는다. 결과에는 mai-notes 버튼이 없다. 채보영상은 기존 채보별 YouTube 검색 링크다. 특정 영상 존재를 보장하지 않는다.
 - 매핑 검토는 `SELECT source, id, reason FROM issues ORDER BY source, id;`로 한다. `sheets`에서 song, kind, diff, shift_song, chart, notes_url을 확인할 수 있다.
 - 앱 전체 예산 120단위, 초당 2단위 회복을 기준으로 CLI와 봇이 SQLite에서 비용을 공유한다. 버스트는 100단위, 프로세스별 동시 요청은 3개로 제한한다. 동일 캐시 키를 직렬화하고 429의 Retry-After와 지수 백오프를 따른다. GET은 최대 3회 시도한다. 사용 여부가 불명확한 인가 코드나 회전 토큰은 통신 장애 직후 자동 재전송하지 않는다. 통신 장애 시 이전 공용 캐시와 최대 24시간 이내 개인 캐시를 사용한다.
-- `python -m unittest discover -s tests`로 검사한다. `python preview_maimai.py`는 갱신된 DB를 이용해 previews/v2/에 14개 PNG를 쓴다. Discord UI는 객체 미리보기다. 통계와 개인 기록은 테스트 데이터다. 운영과 같은 CJK 폰트는 NotoSansCJK-Regular.ttc와 NotoSansCJK-Bold.ttc가 있는 디렉터리를 MAIMAI_FONTS로 지정한다.
+- `python -m unittest discover -s tests`로 검사한다. `python preview_maimai.py`는 갱신된 DB를 이용해 previews/v3/에 16개 PNG를 쓴다. Discord UI는 객체 미리보기다. 통계와 개인 기록은 테스트 데이터다. 운영과 같은 CJK 폰트는 NotoSansCJK-Regular.ttc와 NotoSansCJK-Bold.ttc가 있는 디렉터리를 MAIMAI_FONTS로 지정한다.
 
 ## 2026-10-21 시행 개발자 약관 점검
 

@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch, Mock, AsyncMock
 
 from cryptography.fernet import Fernet
-from PIL import Image, ImageColor
+from PIL import Image, ImageColor, ImageDraw
 
 import distribution as stats
 import maimai_db as db
@@ -424,6 +424,7 @@ class Statistics(unittest.IsolatedAsyncioTestCase):
         view = ui.Pages(result, 1)
         self.assertTrue(view.embed().fields[0].name.startswith("☑"))
         self.assertIn("적용 레이팅", view.embed().description)
+        self.assertEqual(result.source, "maishift 데이터")
         self.assertEqual(len(view.embed().fields), 10)
         i = Mock()
         i.response.edit_message = AsyncMock()
@@ -458,3 +459,39 @@ class Rendering(unittest.TestCase):
                     ]
                     self.assertTrue(2 <= len(xs) <= 8)
                     self.assertEqual(max(xs) - min(xs) + 1, len(xs))
+
+    def test_center_crop_geometry(self):
+        original = Image.new("RGB", (320, 180))
+        ImageDraw.Draw(original).rectangle((140, 70, 179, 109), "white")
+        for w, h in [(164, 228), (169, 110), (450, 180), (320, 360)]:
+            with patch("maimai_theme.Image.open", return_value=original.copy()):
+                output = art.canvas(w, h)
+            x, y, r, b = output.convert("L").point(lambda n: 255 if n >= 128 else 0).getbbox()
+            self.assertAlmostEqual(x + r, w, delta=1)
+            self.assertAlmostEqual(y + b, h, delta=1)
+            self.assertAlmostEqual(r - x, b - y, delta=1)
+            self.assertAlmostEqual(r - x, 40 * max(w / 320, h / 180), delta=1)
+
+    def test_loss_cell_geometry(self):
+        from fractions import Fraction
+
+        for width in (429, 143):
+            im = Image.new("RGB", (width + 40, 110))
+            draw = ImageDraw.Draw(im)
+            with patch.object(draw, "text", wraps=draw.text) as calls:
+                art.loss_cell(draw, 20, width + 20, 10, Fraction(1, 75), Fraction(1, 15))
+            primary, secondary = calls.call_args_list
+
+            def bounds(call):
+                return draw.textbbox(*call.args, font=call.kwargs["font"], anchor=call.kwargs.get("anchor"))
+
+            main, sub = bounds(primary), bounds(secondary)
+            self.assertGreater(min(main[0], sub[0]), 20)
+            self.assertLess(max(main[2], sub[2]), 20 + width)
+            if width == 429:
+                self.assertAlmostEqual((main[0] + sub[2]) / 2, 20 + width / 2, delta=1)
+                self.assertEqual(sub[0] - main[2], 10)
+                self.assertGreater(sub[3], main[3])
+                self.assertGreater(primary.kwargs["font"].size, 26)
+            else:
+                self.assertLess(main[3], sub[1])

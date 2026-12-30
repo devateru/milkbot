@@ -1,4 +1,7 @@
+import asyncio
 import itertools
+import re
+from unittest.mock import AsyncMock, Mock, patch
 import threading
 import unittest
 from copy import deepcopy
@@ -121,18 +124,19 @@ class Rating(unittest.TestCase):
                 + [(c.id, calc.rating(c.level, calc.CAP, True), True)]
             )
 
-        combos = {}
-        for moves in itertools.product(*(choices(c) for c in charts)):
-            path = tuple(m for m in moves if m)
-            if sum(m[2] for m in path) <= 2:
-                combos.setdefault(sum(m[1] for m in path), set()).add(path)
-        for target in (1, 2, 7, 17, 24, 39, 57, 69, 72, 73, 75, 76, 1000):
-            s = calc.Search(p, target).run(threading.Event())
-            key = min((k for k in combos if k >= target), default=None)
-            found = {tuple(sorted((m.chart.id, m.value, m.ap) for m in path)) for path in s.results}
-            self.assertEqual(found, combos.get(key, set()), target)
-            self.assertEqual(len(s.results), len(found))
-            self.assertTrue(all(p.total(path) == key for path in s.results))
+        for limit in (0, 1, 2):
+            combos = {}
+            for moves in itertools.product(*(choices(c) for c in charts)):
+                path = tuple(m for m in moves if m)
+                if sum(m[2] for m in path) <= limit:
+                    combos.setdefault(sum(m[1] for m in path), set()).add(path)
+            for target in (1, 2, 7, 17, 24, 39, 57, 69, 72, 73, 75, 76, 1000):
+                s = calc.Search(p, target, max_ap=limit).run(threading.Event())
+                key = min((k for k in combos if k >= target), default=None)
+                found = {tuple(sorted((m.chart.id, m.value, m.ap) for m in path)) for path in s.results}
+                self.assertEqual(found, combos.get(key, set()), target)
+                self.assertEqual(len(s.results), len(found))
+                self.assertTrue(all(p.total(path) == key for path in s.results))
 
     def test_group_cardinality_and_limits(self):
         charts = [calc.Chart(k, "old", 148, "Title", "ST") for k in range(2)]
@@ -147,7 +151,7 @@ class Rating(unittest.TestCase):
         self.assertIn("최소 초과", ui.combo_pages(s)[0].description)
         p = example_player()
         self.assertIn("이미", calc.Search(p, p.current).run(threading.Event()).status)
-        s = calc.Search(p, p.current + 15).run(threading.Event())
+        s = calc.Search(p, p.current + 15, max_ap=2).run(threading.Event())
         self.assertTrue(s.results[0][0].ap)
         self.assertTrue(all(m.chart.id >= 100 or m.chart.id == 1 for path in s.results for m in path))
         keys = [(len(path), sum(m.ap for m in path)) for path in s.results]
@@ -162,7 +166,7 @@ class Rating(unittest.TestCase):
         c = calc.Chart(1, "new", 148, "A", "DX", 1000000)
         self.assertFalse(calc.Search(empty([c]), 321).run(threading.Event()).results)
         self.assertFalse(calc.Search(empty([c], 24), 320).run(threading.Event()).results)
-        s = calc.Search(empty([c]), 320).run(threading.Event())
+        s = calc.Search(empty([c]), 320, max_ap=1).run(threading.Event())
         self.assertEqual((s.results[0][0].score, s.results[0][0].ap), (1000000, True))
 
     def test_discord_limits(self):
@@ -184,3 +188,68 @@ class Rating(unittest.TestCase):
         self.assertIn("일부", s.status)
         self.assertTrue(s.results)
         self.assertTrue(all(p.total(path) == s.target for path in s.results))
+
+    def test_displayed_gains(self):
+        p = example_player()
+        for limit in range(3):
+            search = calc.Search(p, p.current + 15, limit).run(threading.Event())
+            self.assertTrue(search.results)
+            for path in search.results:
+                lines = ui.combination(search, path)
+                self.assertEqual(
+                    sum(int(re.search(r"\(\+(\d+)\)$", line)[1]) for line in lines),
+                    p.total(path) - p.current,
+                )
+                self.assertEqual(any(" AP" in line for line in lines), any(m.ap for m in path))
+            for page in ui.combo_pages(search):
+                self.assertNotIn("탐색 완료", page.description)
+                self.assertTrue(all(" AP " not in f.name and "추가 AP" not in f.value for f in page.fields))
+                self.assertEqual(page.footer.text.split(" · ")[-1], "maishift 데이터")
+        for limit in (-1, 3):
+            with self.assertRaises(ValueError):
+                calc.Search(p, p.current + 1, limit)
+        incomplete = calc.Search(p, p.current + 15).run(threading.Event(), budget=1)
+        self.assertIn("일부", ui.combo_pages(incomplete)[0].description)
+
+    def test_grouped_gain_changes_cutoff(self):
+        p = example_player()
+        moves = [calc.Move(calc.Chart(k, "new", 145, "A", "DX"), calc.CAP, 326) for k in (500, 501)]
+        # The second new score displaces 316 rather than 315.
+        self.assertEqual(p.total(moves) - p.current, 21)
+        search = calc.Search(p, p.current + 21)
+        self.assertTrue(ui.combination(search, moves)[0].endswith("× 2 (+21)"))
+        upgrade = calc.Move(p.charts[1], calc.CAP, 316, True)
+        lines = ui.combination(search, moves + [upgrade])
+        self.assertIn("→ AP (+1)", lines[0])
+        self.assertTrue(lines[1].endswith("× 2 (+20)"))
+
+    def test_no_repeated_descriptions(self):
+        pages = ui.rating_pages(145, player=example_player())
+        text = str([page.to_dict() for page in pages])
+        for phrase in ("가상 신규", "최소 달성률", "공개 계수", "SEGA"):
+            self.assertNotIn(phrase, text)
+        self.assertIn("maishift 데이터", text)
+        self.assertIn("역보더", text)
+
+
+class APButtons(unittest.IsolatedAsyncioTestCase):
+    async def test_change_without_refetch(self):
+        p = example_player()
+        target = p.current + 15
+        i = Mock(response=AsyncMock(), edit_original_response=AsyncMock())
+        with patch("maishift.player") as get:
+            await ui.show_combos(i, p, target, 0, asyncio.Lock())
+            for limit, delta in [(0, 1), (1, 1), (2, -1), (1, -1), (0, 0)]:
+                view = i.edit_original_response.call_args.kwargs["view"]
+                self.assertIs(view.player, p)
+                self.assertEqual(view.target, target)
+                self.assertEqual(view.page, 0)
+                self.assertEqual(view.count.label, f"AP 개수: {limit}개")
+                self.assertTrue(view.count.disabled)
+                self.assertEqual((view.minus.disabled, view.plus.disabled), (limit == 0, limit == 2))
+                self.assertEqual(" AP " in view.pages[0].fields[0].value, limit > 0)
+                await view.next.callback(i)
+                self.assertEqual(view.page, 1)
+                if delta:
+                    await (view.plus if delta > 0 else view.minus).callback(i)
+            get.assert_not_called()

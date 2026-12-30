@@ -15,7 +15,15 @@ MEAN = "#ffdf82"
 
 
 def canvas(width, height):
-    with Image.open(Path(__file__).with_name("bgtemp.png")) as source:
+    """Crop a centered source box to the destination ratio before one uniform resize."""
+    path = Path(__file__).with_name("bgtemp.webp")
+    if not path.is_file():
+        path = path.with_suffix(".png")
+    with Image.open(path) as source:
         return ImageOps.fit(
-            source.convert("RGB"), (width, height), Image.Resampling.LANCZOS, centering=(0.5, 0.5)
+            source.convert("RGB"),
+            (width, height),
+            method=Image.Resampling.LANCZOS,
+            bleed=0.0,
+            centering=(0.5, 0.5),
         )

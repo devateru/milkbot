@@ -20,7 +20,7 @@ import mai_calculator as calc
 import rating_ui as ui
 from song_filter import SongFilterView, SongModal, FilterState
 
-OUT = Path("previews/v2")
+OUT = Path("previews/v3")
 BG = "#292b30"
 CARD = "#222429"
 FG = "#f4f5f8"
@@ -229,10 +229,15 @@ async def main():
         ("11-constant", ui.rating_pages(145, player=p)),
     ]:
         preview(name + ".png", ui.Pager(pages), pages[0])
-    for name, delta in [("12-new", 4), ("13-ap", 15)]:
-        search = calc.Search(p, p.current + delta).run(threading.Event())
+    for name, delta, limit in [
+        ("12-no-ap", 15, 0),
+        ("13-ap", 15, 1),
+        ("15-multiple", 4, 0),
+        ("16-two-ap", 15, 2),
+    ]:
+        search = calc.Search(p, p.current + delta, limit).run(threading.Event())
         pages = ui.combo_pages(search)
-        preview(name + ".png", ui.Pager(pages) if len(pages) > 1 else None, pages[0])
+        preview(name + ".png", ui.ComboPager(pages, search, asyncio.Lock()), pages[0])
 
 
 def example_player():

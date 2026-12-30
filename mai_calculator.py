@@ -198,7 +198,10 @@ class Player:
 class Search:
     """Bounded exact enumeration by depth and AP count. IDs in a fresh group are interchangeable."""
 
-    def __init__(self, player, target):
+    def __init__(self, player, target, max_ap=0):
+        if max_ap not in (0, 1, 2):
+            raise ValueError("신규 AP 허용 개수는 0~2개입니다.")
+        self.max_ap = max_ap
         self.player = player
         self.target = target
         self.results = []
@@ -224,7 +227,7 @@ class Search:
                 ap = bool(old and old["combo"] in AP)
                 peak = rating(c.level, c.ceiling, ap, p.version)
                 maxima.append(peak)
-                if peak + (not ap) <= max(cutoff, p.base.get(k, 0)):
+                if peak + (self.max_ap > 0 and not ap and p.version >= 25) <= max(cutoff, p.base.get(k, 0)):
                     continue
                 if c.estimated or (old and not old["ratingAccurate"]):
                     self.excluded = True
@@ -232,8 +235,8 @@ class Search:
                 key = (e, c.level, c.ceiling, k if old else None)
                 groups.setdefault(key, []).append(c)
             upper += sum(sorted(maxima, reverse=True)[:n])
-        if upper + 2 < self.target:
-            self.status = "AP 2개를 포함해도 목표에 도달할 수 없습니다."
+        if upper + self.max_ap < self.target:
+            self.status = "현재 조건에서는 목표에 도달할 수 없습니다."
             return self
         slots = []
         peaks = {e: [] for e in LIMITS}
@@ -248,7 +251,7 @@ class Search:
                 if a <= c.ceiling and not (c.ceiling == a == 1000000) and v > floor
             ]
             bonus = []
-            if p.version >= 25 and (not old or old["combo"] not in AP):
+            if self.max_ap and p.version >= 25 and (not old or old["combo"] not in AP):
                 v = rating(c.level, c.ceiling, True, p.version)
                 if v > floor:
                     bonus = [(c.ceiling, v, True)]
@@ -332,7 +335,7 @@ class Search:
                 1,
                 min(len(gains), self.target - p.current) + 1,
             ):
-                for aps in range(min(depth, 2) + 1):
+                for aps in range(min(depth, self.max_ap) + 1):
                     visit(0, depth, aps)
             self.status = "탐색 완료"
         except InterruptedError:

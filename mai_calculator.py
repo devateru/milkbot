@@ -193,14 +193,15 @@ class Player:
 
 
 class Search:
-    """Bounded exact enumeration by depth and AP count. IDs in a fresh group are interchangeable."""
+    """Enumerate ordinary plays after deducting a fixed AP credit. IDs in a fresh group are interchangeable."""
 
-    def __init__(self, player, target, max_ap=0):
-        if max_ap not in (0, 1, 2):
-            raise ValueError("신규 AP 허용 개수는 0~2개입니다.")
-        self.max_ap = max_ap
+    def __init__(self, player, target, ap_count=0):
+        if ap_count not in (0, 1, 2) or ap_count and (player.version < 25 or ap_count > target - player.current):
+            raise ValueError("적용할 수 없는 AP 개수입니다.")
+        self.ap_count = ap_count
         self.player = player
-        self.target = target
+        self.goal = target
+        self.target = target - ap_count
         self.results = []
         self.visited = 0
         self.status = "탐색 중"
@@ -208,7 +209,7 @@ class Search:
     def run(self, cancel, seconds=10, budget=45000):
         p = self.player
         if self.target <= p.current:
-            self.status = "이미 달성한 목표입니다."
+            self.status = "AP만으로 목표에 도달합니다." if self.ap_count else "이미 달성한 목표입니다."
             return self
         deadline = monotonic() + seconds
         groups = {}
@@ -223,39 +224,32 @@ class Search:
                 ap = bool(old and old["combo"] in AP)
                 peak = rating(c.level, c.ceiling, ap, p.version)
                 maxima.append(peak)
-                if peak + (self.max_ap > 0 and not ap and p.version >= 25) <= max(cutoff, p.base.get(k, 0)):
+                if peak <= max(cutoff, p.base.get(k, 0)):
                     continue
                 # Outside B35/B15 every qualifying move replaces the same cutoff.
                 key = (e, c.level, c.ceiling, k if k in p.best[e] else None)
                 groups.setdefault(key, []).append(c)
             upper += sum(sorted(maxima, reverse=True)[:n])
-        if upper + self.max_ap < self.target:
+        if upper < self.target:
             self.status = "현재 조건에서는 목표에 도달할 수 없습니다."
             return self
         slots = []
         peaks = {e: [] for e in LIMITS}
         for charts in groups.values():
             c = charts[0]
-            old = p.records.get(c.id)
             floor = p.top[c.era][-1][0] if len(p.top[c.era]) == LIMITS[c.era] else 0
             floor = max(floor, p.base.get(c.id, 0))
-            regular = [
-                (a, v, False)
+            choices = [
+                (a, v)
                 for a, v in steps(c.level)
                 if a <= c.ceiling and not (c.ceiling == a == 1000000) and v > floor
             ]
-            bonus = []
-            if self.max_ap and p.version >= 25 and (not old or old["combo"] not in AP):
-                v = rating(c.level, c.ceiling, True, p.version)
-                if v > floor:
-                    bonus = [(c.ceiling, v, True)]
-            if regular or bonus:
-                choices = regular + bonus
+            if choices:
                 peaks[c.era].extend([rating(c.level, c.ceiling)] * min(len(charts), LIMITS[c.era]))
-                slots.append((charts, choices, [x[1] for x in choices], len(regular)))
+                slots.append((charts, choices, [x[1] for x in choices]))
         slots.sort(key=lambda s: (-s[0][0].level, s[0][0].era, s[0][0].id))
         # Relax chart identity for the bound: the i-th largest new score can at
-        # most replace the i-th lowest incumbent. Bonus points are bounded separately.
+        # most replace the i-th lowest incumbent.
         gains = []
         for group, n in LIMITS.items():
             low = sorted([v for v, _ in p.top[group]] + [0] * (n - len(p.top[group])))
@@ -267,35 +261,33 @@ class Search:
         memory = 0
         path = []
 
-        def visit(start, left, aps, used=0, first=0):
+        def visit(start, left, used=0, first=0):
             nonlocal over, memory
             if cancel.is_set() or monotonic() >= deadline or memory >= budget:
                 raise InterruptedError
             current = p.total(path)
-            if current + upper_gain[left] + aps < self.target:
+            if current + upper_gain[left] < self.target:
                 return
             cutoffs = {e: p.cutoff(e, path) for e in LIMITS}
             for j in range(start, len(slots)):
-                charts, options, values, regular_count = slots[j]
+                charts, options, values = slots[j]
                 pos = used if j == start else 0
                 c = charts[pos]
                 # A previously unselected chart displaces the current cutoff or its own old value.
                 floor = max(cutoffs[c.era], p.base.get(c.id, 0))
-                required = max(1, self.target - current - upper_gain[left - 1] - aps)
+                required = max(1, self.target - current - upper_gain[left - 1])
                 idx0 = max(first if j == start else 0, bisect_left(values, floor + required))
-                if aps == left:
-                    idx0 = max(idx0, regular_count)
-                indices = range(idx0, len(options) if aps else regular_count)
+                indices = range(idx0, len(options))
                 if self.results and over is None:
                     # Each remaining essential play contributes at least one point.
                     cap = floor + self.target - current - (left - 1)
                     indices = range(idx0, min(indices.stop, bisect_left(values, cap + 1)))
                 for idx in indices if left == 1 else reversed(indices):
-                    score, v, ap = options[idx]
+                    score, v = options[idx]
                     self.visited += 1
                     if self.visited % 512 == 0 and (cancel.is_set() or monotonic() >= deadline):
                         raise InterruptedError
-                    path.append(Move(c, score, v, ap))
+                    path.append(Move(c, score, v))
                     value = current + v - floor
                     if value >= self.target:
                         if left == 1 and (
@@ -323,9 +315,9 @@ class Search:
                         continue
                     if left > 1:
                         if pos + 1 < len(charts):
-                            visit(j, left - 1, aps - ap, pos + 1, idx)
+                            visit(j, left - 1, pos + 1, idx)
                         else:
-                            visit(j + 1, left - 1, aps - ap)
+                            visit(j + 1, left - 1)
                     path.pop()
 
         try:
@@ -333,8 +325,7 @@ class Search:
                 1,
                 min(len(gains), self.target - p.current) + 1,
             ):
-                for aps in range(min(depth, self.max_ap) + 1):
-                    visit(0, depth, aps)
+                visit(0, depth)
             self.status = "탐색 완료"
         except InterruptedError:
             self.status = "사용자 취소 · 일부 결과" if cancel.is_set() else "시간·메모리 한도 · 일부 결과"

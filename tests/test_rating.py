@@ -161,17 +161,15 @@ class Rating(unittest.TestCase):
             return (
                 [None]
                 + [(c.id, v, False) for _, v in calc.steps(c.level) if v]
-                + [(c.id, calc.rating(c.level, calc.CAP, True), True)]
             )
 
         for limit in (0, 1, 2):
             combos = {}
             for moves in itertools.product(*(choices(c) for c in charts)):
                 path = tuple(m for m in moves if m)
-                if sum(m[2] for m in path) <= limit:
-                    combos.setdefault(sum(m[1] for m in path), set()).add(path)
+                combos.setdefault(sum(m[1] for m in path), set()).add(path)
             for target in (1, 2, 7, 17, 24, 39, 57, 69, 72, 73, 75, 76, 1000):
-                s = calc.Search(p, target, max_ap=limit).run(threading.Event())
+                s = calc.Search(p, target + limit, ap_count=limit).run(threading.Event())
                 key = min((k for k in combos if k >= target), default=None)
                 found = {tuple(sorted((m.chart.id, m.value, m.ap) for m in path)) for path in s.results}
                 self.assertEqual(found, combos.get(key, set()), target)
@@ -191,12 +189,15 @@ class Rating(unittest.TestCase):
         self.assertIn("최소 초과", ui.combo_pages(s)[0].description)
         p = example_player()
         self.assertIn("이미", calc.Search(p, p.current).run(threading.Event()).status)
-        s = calc.Search(p, p.current + 15, max_ap=2).run(threading.Event())
-        self.assertTrue(s.results[0][0].ap)
-        self.assertTrue(all(m.chart.id >= 100 or m.chart.id == 1 for path in s.results for m in path))
-        keys = [(len(path), sum(m.ap for m in path)) for path in s.results]
-        self.assertEqual(sorted(keys), keys)
-        self.assertLessEqual(max(a for _, a in keys), 2)
+        for count in range(3):
+            s = calc.Search(p, p.current + 6, count).run(threading.Event())
+            normal = calc.Search(p, p.current + 6 - count).run(threading.Event())
+            self.assertEqual(s.results, normal.results)
+            self.assertTrue(s.results)
+            self.assertTrue(all(p.total(path) + count == s.goal for path in s.results))
+        self.assertIn("AP만으로", calc.Search(p, p.current+1, 1).run(threading.Event()).status)
+        with self.assertRaises(ValueError):
+            calc.Search(p, p.current+1, 2)
         self.assertIn("일부", calc.Search(p, p.current + 15).run(threading.Event(), budget=5).status)
         event = threading.Event()
         event.set()
@@ -206,8 +207,9 @@ class Rating(unittest.TestCase):
         c = calc.Chart(1, "new", 148, "A", "DX", 1000000)
         self.assertFalse(calc.Search(empty([c]), 321).run(threading.Event()).results)
         self.assertFalse(calc.Search(empty([c], 24), 320).run(threading.Event()).results)
-        s = calc.Search(empty([c]), 320, max_ap=1).run(threading.Event())
-        self.assertEqual((s.results[0][0].score, s.results[0][0].ap), (1000000, True))
+        with self.assertRaises(ValueError):
+            calc.Search(empty([c], 24), 320, 1)
+        self.assertFalse(calc.Search(empty([c]), 320, 1).run(threading.Event()).results)
 
     def test_discord_limits(self):
         p = example_player()
@@ -302,16 +304,14 @@ class APButtons(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(view.count.label, f"AP 개수: {limit}개")
                 self.assertTrue(view.count.disabled)
                 self.assertEqual((view.minus.disabled, view.plus.disabled), (limit == 0, limit == 2))
-                self.assertEqual(" AP " in view.pages[0].fields[0].value, limit > 0)
+                self.assertFalse(any("AP" in f.value for page in view.pages for f in page.fields))
+                self.assertNotIn("AP 조합", str(view.to_components()))
                 if limit:
-                    self.assertIn(f"AP 최대 {limit}개", view.pages[0].description)
-                    await view.jump.callback(i)
-                    self.assertTrue(any("AP" in field.value for field in view.pages[view.page].fields))
-                    await view.turn(i, -view.page)
+                    self.assertIn(f"AP +{limit} · 남은 필요량 +{15-limit}", view.pages[0].description)
                 await view.next.callback(i)
                 self.assertEqual(view.page, 1)
                 if delta:
                     await (view.plus if delta > 0 else view.minus).callback(i)
-                    self.assertIn(f"AP 최대 {limit + delta}개", i.response.edit_message.call_args.kwargs["content"])
+                    self.assertIn(f"AP {limit + delta}개", i.response.edit_message.call_args.kwargs["content"])
                     i.followup.send.assert_not_called()
             get.assert_not_called()

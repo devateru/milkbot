@@ -583,7 +583,7 @@ class Database(unittest.IsolatedAsyncioTestCase):
             self.assertIn("@example", reply["embed"].title)
             self.assertIn("(+1)", reply["embed"].fields[0].value)
             await reply["view"].plus.callback(i)
-            self.assertEqual(i.edit_original_response.call_args.kwargs["view"].max_ap, 1)
+            self.assertEqual(i.edit_original_response.call_args.kwargs["view"].ap_count, 1)
             await commands[3].callback(i, handle="example")
             reply = i.followup.send.call_args.kwargs
             self.assertIn("@example", reply["embed"].title)

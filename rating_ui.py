@@ -219,16 +219,15 @@ def combination(search, path):
 
 def combo_pages(search):
     p = search.player
-    description = f"{p.current} → {search.target}   ·   필요 +{max(0, search.target - p.current)}"
-    if search.max_ap:
-        matches = sum(any(m.ap for m in path) for path in search.results)
-        description += f"\nAP 최대 {search.max_ap}개 · AP 사용 조합 {matches:,}개"
+    description = f"{p.current} → {search.goal}   ·   필요 +{max(0, search.goal - p.current)}"
+    if search.ap_count:
+        description += f"\nAP +{search.ap_count} · 남은 필요량 +{search.target - p.current}"
     warning = search.status.removeprefix("탐색 완료").removeprefix(" · ")
     if warning:
         description += "\n" + warning
     if search.results and p.total(search.results[0]) > search.target:
         description += "\n" + ("최소 초과" if search.status == "탐색 완료" else "확인된 초과 후보")
-        description += f" {p.total(search.results[0])}"
+        description += f" {p.total(search.results[0]) + search.ap_count}"
     if not search.results and search.target > p.current:
         description += "\n확인된 조합이 없습니다."
     pages = []
@@ -241,11 +240,11 @@ def combo_pages(search):
         return embed
 
     page = new()
-    search.ap_pages = {}
+
     def priority(path):
         # An all-SSS+ path precedes every path that needs a lower score.
         scores = sorted(-m.score for m in path)
-        return scores[-1], len(path), scores, sum(m.ap for m in path)
+        return scores[-1], len(path), scores
 
     for n, path in enumerate(sorted(search.results, key=priority), 1):
         title = f"조합 {n} · {len(path)}회"
@@ -257,8 +256,6 @@ def combo_pages(search):
         for j, chunk in enumerate(chunks):
             if len(page.fields) >= 4 or len(page) + len(chunk) > 5000:
                 page = new()
-            if j == 0:
-                search.ap_pages.setdefault(sum(m.ap for m in path), len(pages) - 1)
             page.add_field(name=title + (" (계속)" if j else ""), value=chunk.strip(), inline=False)
     for i, page in enumerate(pages):
         page.set_footer(text=f"{i + 1} / {len(pages)} · {maishift.NOTICE}")
@@ -313,27 +310,17 @@ class ComboPager(Pager):
     def __init__(self, pages, search, busy, uid=None):
         super().__init__(pages, uid)
         self.player = search.player
-        self.target = search.target
-        self.max_ap = search.max_ap
+        self.target = search.goal
+        self.ap_count = search.ap_count
         self.busy = busy
-        self.minus.disabled = self.max_ap == 0
-        self.plus.disabled = self.max_ap == 2
-        self.count.label = f"AP 개수: {self.max_ap}개"
-
-        count = max(search.ap_pages, default=0)
-        if count:
-            self.ap_page = search.ap_pages[count]
-            self.jump.label = f"AP {count}개 조합 보기"
-        else:
-            self.remove_item(self.jump)
-
-    @discord.ui.button(label="AP 조합 보기", row=0)
-    async def jump(self, i, b):
-        await self.turn(i, self.ap_page - self.page)
+        self.minus.disabled = self.ap_count == 0
+        self.limit = min(2, self.target - self.player.current) if self.player.version >= 25 else 0
+        self.plus.disabled = self.ap_count >= self.limit
+        self.count.label = f"AP 개수: {self.ap_count}개"
 
     async def adjust(self, i, delta):
-        limit = self.max_ap + delta
-        if self.is_finished() or not 0 <= limit <= 2:
+        limit = self.ap_count + delta
+        if self.is_finished() or not 0 <= limit <= self.limit:
             return await i.response.defer()
         if getattr(self, "adjusting", False):
             return await i.response.defer()
@@ -360,11 +347,11 @@ class ComboPager(Pager):
         await self.adjust(i, 1)
 
 
-async def show_combos(i, player, target, max_ap, busy, *, private=False, update=False):
-    search = calc.Search(player, target, max_ap)
+async def show_combos(i, player, target, ap_count, busy, *, private=False, update=False):
+    search = calc.Search(player, target, ap_count)
     view = Cancel(i.user.id)
     edit = i.edit_original_response
-    pending = f"AP 최대 {max_ap}개 · 기록 조합 탐색 대기 중…"
+    pending = f"AP {ap_count}개 · 기록 조합 탐색 대기 중…"
     if update:
         await i.response.edit_message(content=pending, embed=None, view=view)
     elif private:
@@ -377,7 +364,7 @@ async def show_combos(i, player, target, max_ap, busy, *, private=False, update=
             if view.event.is_set():
                 await edit(content="탐색을 취소했습니다.", view=None)
                 return False
-            await edit(content=f"AP 최대 {max_ap}개 · B35 · B15 조합 탐색 중…", view=view)
+            await edit(content=f"AP {ap_count}개 · B35 · B15 조합 탐색 중…", view=view)
             task = asyncio.create_task(asyncio.to_thread(search.run, view.event))
             while not (await asyncio.wait([task], timeout=3))[0]:
                 await edit(content=f"탐색 중 · 후보 {search.visited:,}건 검사", view=view)

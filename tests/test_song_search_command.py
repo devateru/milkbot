@@ -59,14 +59,13 @@ class SongCommandTests(unittest.IsolatedAsyncioTestCase):
         interaction.response.defer = AsyncMock()
         interaction.followup.send = AsyncMock()
         await view.note_scores.callback(interaction)
-        payload = interaction.followup.send.call_args.kwargs
-        self.assertFalse(payload['ephemeral'])
-        self.assertTrue(payload['files'][0].fp.read().startswith(b'\x89PNG'))
+        payload = interaction.edit_original_response.call_args.kwargs
+        interaction.delete_original_response.assert_not_called()
+        self.assertTrue(payload['attachments'][0].fp.read().startswith(b'\x89PNG'))
         sheet.pop('noteCounts')
+        interaction.response.send_message = AsyncMock()
         await view.note_scores.callback(interaction)
-        payload = interaction.followup.send.call_args.kwargs
-        self.assertTrue(payload['ephemeral'])
-        self.assertIn('노트 수 데이터', payload['content'])
+        interaction.response.send_message.assert_awaited_once_with("노트 수 데이터가 없습니다.", ephemeral=True)
 
     async def test_reroll_updates_note_button_and_two_player_charts(self):
         first = {'title': 'Before', 'artist': 'A', 'imageName': 'before.png'}
@@ -88,7 +87,7 @@ class SongCommandTests(unittest.IsolatedAsyncioTestCase):
         interaction.followup.send = AsyncMock()
         with patch('maimai_image.note_image', return_value=b'png') as render:
             await view.note_scores.callback(interaction)
-        files = interaction.followup.send.call_args.kwargs['files']
+        files = interaction.edit_original_response.call_args.kwargs['attachments']
         self.assertEqual([f.filename for f in files], ['notes-1P.png','notes-2P.png'])
         self.assertEqual([call.args for call in render.call_args_list], [(second,sheet),(second,p2)])
 

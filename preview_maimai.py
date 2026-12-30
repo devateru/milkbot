@@ -265,7 +265,7 @@ async def public_previews(index):
         cmd = bot.tree.get_command
         handle = maishift.BASE + "/profile/milk_test"
         await cmd("마이시프트").get_command("기록").callback(i, handle=handle)
-        preview("records.png", None, i.followup.send.call_args.kwargs["embed"])
+        preview("records.png", None, i.edit_original_response.call_args.kwargs["embed"])
         await cmd("달성률분포").callback(i, options=True,handle=handle)
         modal = i.response.send_modal.call_args.args[0]
         components = modal.to_dict()["components"]
@@ -396,7 +396,7 @@ async def integrated(index):
                         assert n == len(result.rows) > 18
                     (OUT / (filename + ".png")).write_bytes(raw)
         await cmd("마이시프트").get_command("기록").callback(i, handle=handle)
-        preview("09-public.png", None, i.followup.send.call_args.kwargs["embed"])
+        preview("09-public.png", None, i.edit_original_response.call_args.kwargs["embed"])
         await cmd("딱코계산").callback(i, current + 2, handle=handle)
         payload = i.edit_original_response.call_args.kwargs
         preview("10-exact.png", payload["view"], payload["embed"])

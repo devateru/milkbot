@@ -71,23 +71,8 @@ async def start(i, *, public=False):
 async def private_reply(i, content, **kwargs):
     # Resolve the public defer before sending anything sensitive.
     if i.extras.pop("public_pending", False):
-        await i.edit_original_response(content="처리 중…", embed=None, view=None)
-        await i.delete_original_response()
+        await i.edit_original_response(content="실행자에게만 보이는 응답입니다.", embed=None, view=None)
     return await i.followup.send(content, ephemeral=True, wait=True, **kwargs)
-
-
-async def result(i, *, private=False, **kwargs):
-    # Discord treats the first followup after defer as an edit, retaining the original visibility.
-    if not private:
-        await i.edit_original_response(content="결과를 전송하고 있습니다…", view=None)
-    msg = await i.followup.send(ephemeral=private, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
-    i.extras["progress"] = False
-    if not private:
-        try:
-            await i.delete_original_response()
-        except discord.HTTPException:
-            pass
-    return msg
 
 
 class View(discord.ui.View):

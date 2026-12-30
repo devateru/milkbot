@@ -158,7 +158,11 @@ class Database(unittest.IsolatedAsyncioTestCase):
             item["component"]["values" if isinstance(val, list) else "value"] = val
         modal._refresh(i, components, {})
         await modal.on_submit(i)
+        self.assertFalse(i.response.send_message.call_args.kwargs.get("ephemeral", False))
+        self.assertNotIn("13.9", i.response.send_message.call_args.args[0])
+        await view.details.callback(i)
         self.assertTrue(i.response.send_message.call_args.kwargs["ephemeral"])
+        self.assertIn("13.9", i.response.send_message.call_args.args[0])
         self.assertEqual(view.state.era, "new")
         self.assertEqual(view.state.diff_min, 13.9)
         await view.submit.callback(i)
@@ -589,9 +593,11 @@ class Database(unittest.IsolatedAsyncioTestCase):
             await reply["view"].plus.callback(i)
             self.assertEqual(i.edit_original_response.call_args.kwargs["view"].ap_count, 1)
             await commands[3].callback(i, handle="example")
-            reply = i.followup.send.call_args.kwargs
+            reply = i.edit_original_response.call_args.kwargs
+            i.response.defer.assert_awaited_with(thinking=True, ephemeral=False)
+            i.delete_original_response.assert_not_called()
             self.assertIn("@example", reply["embed"].title)
-            self.assertIn("Title", reply["file"].fp.read().decode("utf-8-sig"))
+            self.assertIn("Title", reply["attachments"][0].fp.read().decode("utf-8-sig"))
             self.assertEqual(get.call_count, 2)
             with patch("maishift.target_player", side_effect=ValueError(api.NO_PUBLIC)):
                 await modal.on_submit(i)
@@ -789,7 +795,7 @@ class Database(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot, "_song_lookup", SongLookup([SONG], [])):
             view = SongFilterView(1, bot.draw_song)
             await view.submit.callback(i)
-            i.response.defer.assert_awaited_once_with(thinking=True, ephemeral=False)
+            i.response.defer.assert_awaited_once_with(thinking=False)
             i.edit_original_response.assert_awaited_once()
             self.assertIn("Title", i.edit_original_response.call_args.kwargs["embed"].title)
             i.followup.send.assert_not_called()

@@ -130,17 +130,28 @@ class Reports(unittest.IsolatedAsyncioTestCase):
             patch.dict(os.environ, MAISHIFT_API_KEY=""),
         ):
             await v.note_scores.callback(i)
-        i.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
-        i.followup.send.assert_awaited_once()
-        self.assertNotIn("content", i.followup.send.call_args.kwargs)
-        self.assertFalse(i.followup.send.call_args.kwargs["ephemeral"])
-        i.delete_original_response.assert_awaited_once()
+        i.response.defer.assert_awaited_once_with(thinking=True, ephemeral=False)
+        i.followup.send.assert_not_called()
+        self.assertIn("attachments", i.edit_original_response.call_args.kwargs)
+        i.delete_original_response.assert_not_called()
         i.response.edit_message.assert_not_called()
         pages = maimai_ui.Pages(stats.Result("test", "", []), 42, private=True)
         i.data["custom_id"] = pages.full.custom_id
         self.assertFalse(await pages.interaction_check(i))
         pages.private = False
         self.assertTrue(await pages.interaction_check(i))
+
+    async def test_personal_records_stay_on_private_original(self):
+        import bot
+
+        i = interaction()
+        data = dict(handle="test", rating=0, syncedAt="test", records=[], best={"old": [], "new": []})
+        with patch("maishift.target_player", return_value=data):
+            await bot.tree.get_command("마이시프트").get_command("기록").callback(i)
+        i.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+        self.assertEqual(i.edit_original_response.call_args.kwargs["attachments"][0].filename, "records.txt")
+        i.followup.send.assert_not_called()
+        i.delete_original_response.assert_not_called()
 
     async def test_live_board_keeps_original_command(self):
         import bot
@@ -167,6 +178,7 @@ class Reports(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot, "_song_lookup", index), patch("maishift.load", return_value=None), patch("maishift.player", return_value=None):
             await bot.tree.get_command("달성률분포").callback(i)
         i.response.send_message.assert_not_called()
+        i.delete_original_response.assert_not_called()
         i.followup.send.assert_awaited_once_with(stats.MANUAL, ephemeral=True, wait=True)
         i = interaction()
         with (
@@ -189,7 +201,7 @@ class Reports(unittest.IsolatedAsyncioTestCase):
             patch("distribution.query", return_value=result),
         ):
             await maimai_ui.distribute(i, Mock())
-        i.edit_original_response.assert_awaited_once_with(content="처리 중…", embed=None, view=None)
+        i.edit_original_response.assert_awaited_once_with(content="실행자에게만 보이는 응답입니다.", embed=None, view=None)
         self.assertTrue(i.followup.send.call_args.kwargs["ephemeral"])
         self.assertTrue(i.followup.send.call_args.kwargs["view"].private)
 

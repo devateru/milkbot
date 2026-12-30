@@ -173,8 +173,12 @@ class SongFilterView(ui.View):
 
     @discord.ui.button(label="선곡", style=discord.ButtonStyle.primary)
     async def submit(self, i, b):
-        await self.draw(i, build_result(self.state))
-        self.stop()
+        if await self.draw(i, build_result(self.state), panel=True):
+            self.stop()
+
+    @discord.ui.button(label="설정 확인")
+    async def details(self, i, b):
+        await i.response.send_message(self.summary(), ephemeral=True)
 
     @discord.ui.button(label="기본 설정")
     async def edit(self, i, b):
@@ -271,6 +275,6 @@ class SongModal(ui.Modal):
         except ValueError as exc:
             return await i.response.send_message(str(exc), ephemeral=True)
         if i.message:
-            await i.response.edit_message(content=self.panel.summary(), view=self.panel)
+            await i.response.edit_message(content="랜덤선곡 · 설정을 변경했습니다.", view=self.panel)
         else:
-            await i.response.send_message(self.panel.summary(), view=self.panel, ephemeral=True)
+            await i.response.send_message("랜덤선곡 · 설정을 확인하거나 선곡하세요.", view=self.panel)

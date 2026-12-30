@@ -608,15 +608,15 @@ class SongResultView(ui.View):
     async def note_scores(self, i, b):
         chart = self.current_chart
         sheets = [self.current_p1_sheet, self.current_p2_sheet]
-        await ui.start(i)
+        if any(sheet and not sheet.get("noteCounts") for sheet in sheets):
+            return await i.response.send_message("노트 수 데이터가 없습니다.", ephemeral=True)
+        await ui.start(i, public=True)
         files = []
         for player, sheet in enumerate(sheets, 1):
             if sheet:
-                if not sheet.get("noteCounts"):
-                    return await i.followup.send(content="노트 수 데이터가 없습니다.", ephemeral=True)
                 raw = await asyncio.to_thread(art.note_image, chart, sheet)
                 files.append(discord.File(BytesIO(raw), filename=f"notes-{player}P.png"))
-        await ui.result(i, files=files)
+        await i.edit_original_response(attachments=files)
 
 
 class RandomSongResultView(SongResultView):
@@ -648,11 +648,16 @@ async def randsong(interaction: discord.Interaction, options: bool = False):
     await draw_song(interaction, dict(difficulty=["master", "remaster"], diff_min=1, diff_max=15))
 
 
-async def draw_song(interaction, filters):
-    await ui.start(interaction, public=True)
+async def draw_song(interaction, filters, *, panel=False):
+    if panel:
+        ui.begin(interaction)
+        await interaction.response.defer(thinking=False)
+    else:
+        await ui.start(interaction, public=True)
     results = await asyncio.to_thread(search_chart, songs=_song_lookup.songs, **filters)
     if not results:
-        return await ui.private_reply(interaction, "조건에 맞는 곡이 없습니다.")
+        await ui.private_reply(interaction, "조건에 맞는 곡이 없습니다.")
+        return False
     chart, p1, p2 = choose_chart(results)
     view = RandomSongResultView(
         user_id=interaction.user.id,
@@ -661,7 +666,8 @@ async def draw_song(interaction, filters):
         current_p1_sheet=p1,
         current_p2_sheet=p2,
     )
-    await interaction.edit_original_response(embed=make_song_embed(chart, p1, p2), view=view)
+    await interaction.edit_original_response(content=None, embed=make_song_embed(chart, p1, p2), view=view)
+    return True
 
 
 @tree.command(name="곡검색", description="곡명이나 대체어로 마이마이 곡을 검색합니다.")

@@ -303,7 +303,7 @@ def register(tree, index, ready):
     async def records(
         i: discord.Interaction, song: str = "", user: discord.User | None = None, handle: str = ""
     ):
-        await ui.start(i)
+        await ui.start(i, public=bool(user or handle))
         try:
             data = await asyncio.to_thread(maishift.target_player, i.user.id, user, handle)
             if not data:
@@ -344,13 +344,9 @@ def register(tree, index, ready):
                             top.append(f"{discord.utils.escape_markdown(r['title'][:80])} · {info}")
                 embed.add_field(name=name, value="\n".join(top) or "해당 기록이 없습니다.", inline=False)
             embed.set_footer(text="전체 기록은 첨부 파일에서 확인하세요 · " + maishift.NOTICE)
-            await ui.result(
-                i,
-                embed=embed,
-                file=discord.File(BytesIO("\n".join(lines).encode("utf-8-sig")), filename="records.txt"),
-                private=not (user or handle),
-            )
+            file = discord.File(BytesIO("\n".join(lines).encode("utf-8-sig")), filename="records.txt")
+            await i.edit_original_response(embed=embed, attachments=[file])
         except ui.Problem as e:
             await ui.failure(i, e)
         except ValueError as e:
-            await i.followup.send(str(e), ephemeral=True)
+            await ui.private_reply(i, str(e))

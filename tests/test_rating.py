@@ -20,6 +20,19 @@ def empty(charts, version=26):
 
 
 class Rating(unittest.TestCase):
+    def test_all_ranks_descend_across_pages(self):
+        for level in (10, 139, 148, 150):
+            lines = [
+                line
+                for page in ui.rating_pages(level)
+                for f in page.fields
+                for line in f.value.splitlines()
+            ]
+            self.assertIn("(AP +1)", lines[0])
+            scores = [float(line.split("%")[0]) for line in lines]
+            self.assertEqual(scores, sorted(scores, reverse=True))
+            self.assertEqual((scores[0], scores[-1]), (100.5, 0))
+
     def test_d_descends_across_pages_after_c(self):
         for level in (10, 139, 148, 150):
             fields = [f for page in ui.rating_pages(level) for f in page.fields]

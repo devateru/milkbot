@@ -167,13 +167,31 @@ class Reports(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot, "_song_lookup", index), patch("maishift.load", return_value=None), patch("maishift.player", return_value=None):
             await bot.tree.get_command("달성률분포").callback(i)
         i.response.send_message.assert_not_called()
-        i.followup.send.assert_awaited_once_with(stats.MANUAL, ephemeral=True)
+        i.followup.send.assert_awaited_once_with(stats.MANUAL, ephemeral=True, wait=True)
+        i = interaction()
         with (
             patch("maishift.target_player", side_effect=AssertionError),
             patch("maishift.public", return_value={"charts": [], "band": {"from": 15500, "to": 15750}}),
         ):
             await maimai_ui.distribute(i, index, "14.1~14.2", "15500", "15750", "SSS+", "new")
-        self.assertFalse(i.followup.send.call_args.kwargs["ephemeral"])
+        i.response.defer.assert_awaited_once_with(thinking=True, ephemeral=False)
+        i.edit_original_response.assert_awaited_once()
+        i.delete_original_response.assert_not_called()
+        i.followup.send.assert_not_called()
+
+    async def test_private_distribution_never_edits_public_embed(self):
+        i = interaction()
+        result = Mock(rows=[], header="private", handle="hidden", average=0, note="")
+        with (
+            patch("maishift.shareable_player", return_value=({"version": 26}, True)),
+            patch("maishift.current_index", return_value=Mock()),
+            patch("distribution.filters"),
+            patch("distribution.query", return_value=result),
+        ):
+            await maimai_ui.distribute(i, Mock())
+        i.edit_original_response.assert_awaited_once_with(content="처리 중…", embed=None, view=None)
+        self.assertTrue(i.followup.send.call_args.kwargs["ephemeral"])
+        self.assertTrue(i.followup.send.call_args.kwargs["view"].private)
 
 
 class Freshness(unittest.TestCase):

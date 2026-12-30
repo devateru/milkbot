@@ -273,7 +273,7 @@ async def public_previews(index):
             item["component"]["values" if isinstance(value, list) else "value"] = value
         modal._refresh(i, components, {})
         await modal.on_submit(i)
-        payload = i.followup.send.call_args.kwargs
+        payload = i.edit_original_response.call_args.kwargs
         view = payload["view"]
         preview("distribution.png", view, payload["embed"])
         for name, top in [("top15", True), ("list", False)]:
@@ -381,7 +381,7 @@ async def integrated(index):
     ):
         for include, name in [(False, "04-auto"), (True, "05-include")]:
             await cmd("달성률분포").callback(i, handle=handle, include_updated=include)
-            payload = i.followup.send.call_args.kwargs
+            payload = i.edit_original_response.call_args.kwargs
             view = payload["view"]
             preview(name + ".png", view, payload["embed"])
             if not include:

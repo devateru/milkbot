@@ -33,7 +33,7 @@ def distribution_embed(result, page):
 
 
 async def images(interaction, result, offset=0, *, top15=False, private=False, size=None):
-    await ui.start(interaction)
+    await ui.start(interaction, public=not private)
     end = min(len(result.rows), 15) if top15 else len(result.rows)
     limit = getattr(interaction, "filesize_limit", 8 << 20)
     size = size or min(end, art.row_limit(result.header))
@@ -62,7 +62,7 @@ async def images(interaction, result, offset=0, *, top15=False, private=False, s
 
         button.callback = more
         view.add_item(button)
-    await ui.result(interaction, files=files, view=view, private=private)
+    await interaction.edit_original_response(attachments=files, view=view)
 
 
 class Pages(ui.View):
@@ -108,7 +108,7 @@ class Pages(ui.View):
 
 
 async def distribute(i, index, *values, user=None, handle="", include_updated=False, personal_defaults=False):
-    await ui.start(i)
+    await ui.start(i, public=True)
     try:
         if index is None:
             raise ui.Problem("곡 데이터를 준비 중입니다.")
@@ -129,11 +129,13 @@ async def distribute(i, index, *values, user=None, handle="", include_updated=Fa
             stats.query, index.songs, data, options, preset=auto, include_updated=include_updated
         )
         view = Pages(result, i.user.id, private)
-        await ui.result(i, embed=view.embed(), view=view, private=private)
+        if private:
+            return await ui.private_reply(i, None, embed=view.embed(), view=view)
+        await i.edit_original_response(embed=view.embed(), view=view)
     except ui.Problem as e:
         await ui.failure(i, e)
     except ValueError as e:
-        await i.followup.send(str(e), ephemeral=True)
+        await ui.private_reply(i, str(e))
 
 
 class DistributionModal(ui.Modal, title="달성률분포 필터"):

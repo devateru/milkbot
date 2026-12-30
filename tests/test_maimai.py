@@ -504,10 +504,11 @@ class Database(unittest.IsolatedAsyncioTestCase):
             ]),
         ):
             await bot.tree.get_command("달성률분포").callback(i, options=False, user=Mock(id=43))
-            result = i.followup.send.call_args.kwargs["view"].result
+            result = i.edit_original_response.call_args.kwargs["view"].result
             self.assertEqual(result.handle, "example")
             self.assertIn("15740~15990", result.header)
-            self.assertEqual(i.followup.send.await_count, 1)
+            i.followup.send.assert_not_called()
+            i.delete_original_response.assert_not_called()
             self.assertIn("신곡 14.0~14.6 · 구곡 14.2~14.8", result.header)
             self.assertIn("달성 제외", result.header)
             self.assertEqual(len(result.rows), 2)
@@ -531,8 +532,10 @@ class Database(unittest.IsolatedAsyncioTestCase):
             i = Mock(response=AsyncMock(), followup=AsyncMock(), edit_original_response=AsyncMock(), delete_original_response=AsyncMock())
             await bot.tree.get_command("달성률분포").callback(i)
             get.assert_called_once_with(i.user.id, None, "example")
-            reply = i.followup.send.call_args.kwargs
-            self.assertFalse(reply["ephemeral"])
+            i.response.defer.assert_awaited_once_with(thinking=True, ephemeral=False)
+            i.followup.send.assert_not_called()
+            i.delete_original_response.assert_not_called()
+            reply = i.edit_original_response.call_args.kwargs
             self.assertFalse(reply["view"].private)
             self.assertIn("신곡 14.0~14.6 · 구곡 14.0~14.6", reply["embed"].description)
 
@@ -568,8 +571,9 @@ class Database(unittest.IsolatedAsyncioTestCase):
                 "maishift.public", return_value=dict(band={"from": 15500, "to": 15750}, charts=[])
             ):
                 await modal.on_submit(i)
-            reply = i.followup.send.call_args.kwargs
-            self.assertFalse(reply["ephemeral"])
+            reply = i.edit_original_response.call_args.kwargs
+            i.response.defer.assert_awaited_with(thinking=True, ephemeral=False)
+            i.delete_original_response.assert_not_called()
             self.assertEqual(reply["view"].uid, 7)
             self.assertEqual(reply["view"].result.handle, "example")
             self.assertIn("@example", reply["embed"].title)
@@ -906,14 +910,16 @@ class Statistics(unittest.IsolatedAsyncioTestCase):
         self.assertIn("곡14", strings)
         self.assertNotIn("곡15", strings)
         self.assertIn("@test", strings)
-        files = i.followup.send.call_args.kwargs["files"]
+        i.delete_original_response.assert_not_called()
+        files = i.edit_original_response.call_args.kwargs["attachments"]
         self.assertEqual(len(files), 1)
         with Image.open(files[0].fp) as im:
             self.assertEqual(im.getpixel((768 + 498, 265)), ImageColor.getrgb(art.MEAN))
         self.assertEqual(art.list_page(stats.Result("x", "", rows[:4]), 0, top15=True)[1], 4)
         self.assertEqual(art.list_page(result, 14, top15=True)[1], 1)
         await view.full.callback(i)
-        files = i.followup.send.call_args.kwargs["files"]
+        i.delete_original_response.assert_not_called()
+        files = i.edit_original_response.call_args.kwargs["attachments"]
         self.assertEqual([f.filename for f in files], ["list-1-20.png"])
 
     async def test_checked_rows_and_paging(self):

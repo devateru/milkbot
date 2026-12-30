@@ -775,6 +775,25 @@ class Database(unittest.IsolatedAsyncioTestCase):
             page = rating_ui.rating_pages(141, song, sheet)[0]
             self.assertNotIn("추정", str(page.to_dict()))
 
+    async def test_filtered_draw_preserves_public_response(self):
+        with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
+            import bot
+        i = Mock(edit_original_response=AsyncMock(), delete_original_response=AsyncMock())
+        i.user.id = 1
+        i.response.defer = AsyncMock()
+        i.followup.send = AsyncMock()
+        with patch.object(bot, "_song_lookup", SongLookup([SONG], [])):
+            view = SongFilterView(1, bot.draw_song)
+            await view.submit.callback(i)
+            i.response.defer.assert_awaited_once_with(thinking=True, ephemeral=False)
+            i.edit_original_response.assert_awaited_once()
+            self.assertIn("Title", i.edit_original_response.call_args.kwargs["embed"].title)
+            i.followup.send.assert_not_called()
+            i.delete_original_response.assert_not_called()
+            with patch.object(bot, "search_chart", return_value=[]):
+                await bot.randsong.callback(i)
+            self.assertTrue(i.followup.send.call_args.kwargs["ephemeral"])
+
     async def test_notification_commands_and_restart(self):
         with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
             import bot
@@ -795,7 +814,10 @@ class Database(unittest.IsolatedAsyncioTestCase):
         i.followup.send = AsyncMock()
         with patch.object(bot, "_song_lookup", index):
             await bot.randsong.callback(i)
-            self.assertIn("Title", i.followup.send.call_args.kwargs["embed"].title)
+            i.response.defer.assert_awaited_once_with(thinking=True, ephemeral=False)
+            self.assertIn("Title", i.edit_original_response.call_args.kwargs["embed"].title)
+            i.followup.send.assert_not_called()
+            i.delete_original_response.assert_not_called()
             cmd = bot.tree.get_command("달성률분포")
             self.assertFalse(cmd.parameters[0].default)
             self.assertFalse(bot.randsong.parameters[0].default)

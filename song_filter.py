@@ -173,7 +173,6 @@ class SongFilterView(ui.View):
 
     @discord.ui.button(label="선곡", style=discord.ButtonStyle.primary)
     async def submit(self, i, b):
-        await ui.start(i)
         await self.draw(i, build_result(self.state))
         self.stop()
 

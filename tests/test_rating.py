@@ -38,6 +38,11 @@ class Rating(unittest.TestCase):
         self.assertEqual(calc.era(26, 27), "old")
         self.assertEqual(calc.era(27, 27), "new")
 
+    def test_reverse_value_format(self):
+        fields = ui.rating_pages(145)[0].fields
+        self.assertEqual(fields[1].name, "SSS · Rating 313-314 (323)")
+        self.assertIn("100.4999% → 323 (역보더)", fields[1].value)
+
     def test_minimum_ticks(self):
         for level in range(10, 151):
             prev = -1

@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import subprocess
+import sqlite3
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -10,6 +11,7 @@ import time
 from urllib.parse import quote
 
 import discord
+import requests
 from discord import app_commands
 from dotenv import load_dotenv
 
@@ -62,6 +64,60 @@ async def refresh_song_lookup():
         index = await asyncio.to_thread(db.index)
         if index:
             _song_lookup = index
+
+
+def refresh_embed(result, elapsed):
+    embed = discord.Embed(title="곡 DB 갱신 완료", color=0xFA957E)
+    embed.add_field(name="곡", value=f"{result['old_songs']:,} → {result['songs']:,}")
+    embed.add_field(name="채보", value=f"{result['old_sheets']:,} → {result['sheets']:,}")
+    embed.add_field(name="마이시프트 매핑", value=f"{result['mapped']:,}개")
+    embed.add_field(name="추가된 곡", value=f"{result['added_songs']:,}개")
+    embed.add_field(name="추가된 채보", value=f"{result['added_sheets']:,}개")
+    embed.add_field(name="수정된 곡 정보", value=f"{result['modified']:,}곡")
+    source = "arcade-songs / maishift" if result["mapped"] else "arcade-songs"
+    embed.set_footer(text=f"{source}  ·  소요 시간 {elapsed:.1f}초")
+    return embed
+
+
+@tree.command(name="곡db갱신", description="관리자 전용 · 국제판 곡과 채보 정보를 즉시 갱신합니다.")
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def refresh_catalogue(i: discord.Interaction):
+    if i.user.id != BOT_DEVELOPER_ID:
+        return await i.response.send_message("봇 관리자만 사용할 수 있습니다.", ephemeral=True)
+    await i.response.defer(thinking=True, ephemeral=True)
+    started = time.monotonic()
+    try:
+        result = await asyncio.to_thread(db.refresh, force=True, report=True)
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return await i.edit_original_response(
+                content="곡 DB가 갱신 중이거나 사용 중입니다. 잠시 후 다시 시도하세요."
+            )
+        reason = "SQLite 파일과 저장 공간을 확인하세요."
+    except maishift.Unavailable as exc:
+        reason = (
+            f"마이시프트 곡 목록 요청 실패 ({exc.reason})."
+            if exc.reason
+            else "마이시프트 응답을 확인할 수 없습니다."
+        )
+    except requests.RequestException:
+        reason = "곡 데이터 서버에 연결하지 못했습니다."
+    except (KeyError, TypeError, ValueError):
+        reason = "곡 데이터가 불완전하거나 API 설정이 올바르지 않습니다."
+    except Exception as exc:
+        logging.warning("수동 곡 갱신 실패 (%s)", type(exc).__name__)
+        reason = "DB 저장 또는 백업에 실패했습니다."
+    else:
+        try:
+            await refresh_song_lookup()
+        except Exception as exc:
+            logging.warning("검색 목록 반영 실패 (%s)", type(exc).__name__)
+            return await i.edit_original_response(
+                content="DB 갱신은 완료했지만 검색 목록 반영에 실패했습니다. 자동으로 다시 시도합니다."
+            )
+        return await i.edit_original_response(embed=refresh_embed(result, time.monotonic() - started))
+    await i.edit_original_response(content=f"곡 DB 갱신 실패 · {reason} 기존 곡 목록을 유지했습니다.")
 
 
 async def keep_song_lookup_updated():

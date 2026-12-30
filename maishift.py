@@ -27,7 +27,9 @@ NOTICE = "maishift 데이터"
 
 
 class Unavailable(ValueError):
-    pass
+    def __init__(self, message="", *, reason=None):
+        super().__init__(message)
+        self.reason = reason
 
 
 class Revoked(ValueError):
@@ -63,6 +65,7 @@ def request(path, cost, token=None, form=None):
     headers = {"X-API-Key": key}
     if token:
         headers["Authorization"] = "Bearer " + token
+    failure = None
     with slots:
         for attempt in range(3):
             pace(cost)
@@ -72,9 +75,10 @@ def request(path, cost, token=None, form=None):
                     BASE + "/api/" + path,
                     headers=headers,
                     data=form,
-                    timeout=(4, 15),
+                    timeout=(4, 30 if path.startswith("v1/songs?") else 15),
                     allow_redirects=False,
                 )
+                failure = f"HTTP {r.status_code}"
                 if r.status_code == 429:
                     pace(0, max(2**attempt, int(r.headers.get("Retry-After", "1"))))
                     continue
@@ -89,15 +93,17 @@ def request(path, cost, token=None, form=None):
                         raise Revoked("마이시프트 인증이 만료되었거나 철회되었습니다. 다시 연동하세요.")
                 if r.status_code < 500:
                     raise ValueError("마이시프트 인증 또는 요청을 확인하세요. 만료 시 다시 연동하세요.")
+            except requests.Timeout:
+                failure = "응답 시간 초과"
             except (requests.RequestException, json.JSONDecodeError):
-                pass
+                failure = "연결 또는 응답 형식 오류"
             if form:  # never retry a potentially spent code or rotating refresh token
                 break
             time.sleep(2**attempt)
-    raise Unavailable("마이시프트에 연결하지 못했습니다. 잠시 후 다시 시도하세요.")
+    raise Unavailable("마이시프트에 연결하지 못했습니다. 잠시 후 다시 시도하세요.", reason=failure)
 
 
-def public(path, cost, ttl, force=False):
+def public(path, cost, ttl, force=False, *, pending=None):
     with locks[hash(path) % len(locks)]:
         age, old = store.cache(path)
         if old is not None and age < ttl and not force:
@@ -119,11 +125,16 @@ def public(path, cost, ttl, force=False):
                         raise Unavailable("채보 데이터가 불완전합니다.")
             elif "charts" not in result or "band" not in result:
                 raise Unavailable("통계 응답 오류")
-        except (Unavailable, KeyError, TypeError):
-            if old is not None:
+        except (Unavailable, KeyError, TypeError) as exc:
+            if old is not None and not (force and pending is not None):
                 return old
+            if isinstance(exc, Unavailable):
+                raise
             raise Unavailable("마이시프트 응답을 사용할 수 없습니다.") from None
-        store.save_cache(path, result)
+        if pending is None:
+            store.save_cache(path, result)
+        else:
+            pending[path] = result
         return result
 
 

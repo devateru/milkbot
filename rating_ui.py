@@ -54,12 +54,17 @@ def build_player(index, data):
 
 def score_ranges(rows):
     spans = []
-    for _, value in rows:
+    reverse = []
+    for score, value in rows:
+        if score in calc.REVERSE:
+            reverse.append(str(value))
+            continue
         if spans and value <= spans[-1][1] + 1:
             spans[-1][1] = value
         else:
             spans.append([value, value])
-    return ", ".join(str(a) if a == b else f"{a}–{b}" for a, b in spans)
+    normal = ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in spans)
+    return normal + (" (" + ", ".join(reverse) + ")" if reverse else "")
 
 
 def rating_pages(level, song=None, sheet=None, player=None):

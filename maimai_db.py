@@ -263,7 +263,34 @@ def merge(songs, shift, manifest, prior):
     return catalog, issues
 
 
-def refresh(force=False):
+def _changes(db, catalog, prior):
+    # Compare parsed data so JSON key order never counts as a song edit.
+    songs = {row["songId"]: {k: v for k, v in row.items() if k != "sheets"} for row in catalog}
+    sheets = {(row["songId"], s["type"], s["difficulty"]): s for row in catalog for s in row["sheets"]}
+    existing = set()
+    modified = set()
+    for sid, data in db.execute("SELECT id,data FROM songs"):
+        existing.add(sid)
+        if sid in songs and songs[sid] != json.loads(data):
+            modified.add(sid)
+    for sid, kind, diff, data in db.execute("SELECT song,kind,diff,data FROM sheets"):
+        if sid in songs and sheets.get((sid, kind, diff)) != json.loads(data):
+            modified.add(sid)
+    added = sheets.keys() - prior.keys()
+    modified.update(sid for sid, _, _ in added if sid in existing)
+    return dict(
+        old_songs=len(existing),
+        songs=len(songs),
+        old_sheets=len(prior),
+        sheets=len(sheets),
+        added_songs=len(songs.keys() - existing),
+        added_sheets=len(added),
+        modified=len(modified),
+        mapped=sum(bool(s.get("chartId")) for s in sheets.values()),
+    )
+
+
+def refresh(force=False, *, report=False):
     from maishift import public
 
     migrate()
@@ -279,16 +306,20 @@ def refresh(force=False):
         if previous:
             backup()
         songs, _ = get_data()
+        pending = {}
         shift = cache("songs")[1]
         if os.getenv("MAISHIFT_API_KEY"):
             try:
-                shift = public("songs", 10, int(os.getenv("MAISHIFT_SONG_TTL", 43200)), force)
+                shift = public(
+                    "songs", 10, int(os.getenv("MAISHIFT_SONG_TTL", 43200)), force, pending=pending
+                )
             except ValueError:
+                if force:
+                    raise
                 logging.warning("마이시프트 갱신 실패, 이전 매핑 사용")
                 if shift is None and any(v[0] for v in prior.values()):
                     raise
         age, manifest = cache("manifest")
-        fresh_manifest = False
         if force or age >= int(os.getenv("MAI_NOTES_TTL", 86400)):
             try:
                 response = requests.get(MANIFEST, timeout=20)
@@ -310,7 +341,7 @@ def refresh(force=False):
                 if manifest and len(candidate["charts"]) < len(manifest["charts"]) * 0.9:
                     raise ValueError()
                 manifest = candidate
-                fresh_manifest = True
+                pending["manifest"] = manifest
                 del data
             except (requests.RequestException, ValueError, KeyError):
                 logging.warning("mai-notes 갱신 실패")
@@ -326,6 +357,8 @@ def refresh(force=False):
             raise ValueError("불완전한 목록으로 갱신을 중단합니다.")
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if report:
+                result = _changes(db, catalog, prior)
             db.execute("CREATE TEMP TABLE current(song,kind,diff,PRIMARY KEY(song,kind,diff))")
             for row in catalog:
                 sid = row["songId"]
@@ -355,8 +388,14 @@ def refresh(force=False):
             db.execute("DELETE FROM issues")
             db.executemany("INSERT INTO issues VALUES(?,?,?)", issues)
             db.execute("REPLACE INTO state VALUES('updated',?)", (str(time.time()),))
-        if fresh_manifest:
-            save_cache("manifest", manifest)
+            # Publish source snapshots only if the catalogue transaction also succeeds.
+            for key, data in pending.items():
+                db.execute(
+                    "REPLACE INTO cache VALUES (?,?,?)",
+                    (key, time.time(), json.dumps(data, ensure_ascii=False)),
+                )
+        if report:
+            return result
         return len(catalog), len(issues)
 
 

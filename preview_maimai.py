@@ -4,7 +4,11 @@ import asyncio
 from pathlib import Path
 import os
 import re
-from unittest.mock import patch
+from unittest.mock import patch, Mock, AsyncMock
+import tempfile
+import sys
+import sqlite3
+from contextlib import closing
 from PIL import Image, ImageDraw
 
 os.environ.setdefault("DISCORD_TOKEN", "preview")
@@ -20,7 +24,7 @@ import mai_calculator as calc
 import rating_ui as ui
 from song_filter import SongFilterView, SongModal, FilterState
 
-OUT = Path("previews/v3")
+OUT = Path("previews/v4")
 BG = "#292b30"
 CARD = "#222429"
 FG = "#f4f5f8"
@@ -39,7 +43,7 @@ def clean(s):
     )
 
 
-def preview(filename, view, embed=None, message="", song=None):
+def preview(filename, view, embed=None, message="", song=None, *, sample=True):
     w = 952
     im = Image.new("RGB", (w, 2400), BG)
     d = ImageDraw.Draw(im)
@@ -48,15 +52,28 @@ def preview(filename, view, embed=None, message="", song=None):
     text(d, 100, 52, "밀크봇", 28, bold=True)
     d.rounded_rectangle((192, 37, 248, 68), 6, "#5865f2")
     text(d, 220, 52, "앱", 19, align="center", bold=True)
-    text(d, 914, 53, "테스트 데이터   ·   Discord UI 미리보기", 20, DIM, align="right")
+    text(
+        d,
+        914,
+        53,
+        ("테스트 데이터" if sample else "로컬 DB 갱신") + "   ·   Discord UI 미리보기",
+        20,
+        DIM,
+        align="right",
+    )
     y = 102
     if embed:
         data = embed.to_dict()
         footer = data.get("footer", {}).get("text", "").splitlines()
+        inline = bool(embed.fields) and all(f.inline for f in embed.fields)
         h = (
             92
             + len(data.get("description", "").splitlines()) * 39
-            + sum(90 + 36 * f["value"].count("\n") for f in data.get("fields", []))
+            + (
+                90 * ((len(embed.fields) + 2) // 3)
+                if inline
+                else sum(90 + 36 * f["value"].count("\n") for f in data.get("fields", []))
+            )
             + len(footer) * 36
         )
         d.rounded_rectangle((32, y, 920, y + h), 14, CARD)
@@ -86,7 +103,14 @@ def preview(filename, view, embed=None, message="", song=None):
         for line in data.get("description", "").splitlines():
             text(d, 66, y + 10, clean(line), 25, DIM, 655 if song else 820)
             y += 39
-        for field in data["fields"]:
+        for k, field in enumerate(data["fields"]):
+            if inline:
+                x = 66 + 276 * (k % 3)
+                text(d, x, y + 21, clean(field["name"]), 24, FG, 260, bold=True)
+                text(d, x, y + 59, clean(field["value"]), 25, DIM, 260)
+                if k % 3 == 2 or k == len(embed.fields) - 1:
+                    y += 90
+                continue
             label = clean(field["name"])
             if label.startswith("☑ "):
                 d.rounded_rectangle((66, y + 9, 90, y + 33), 4, fill="#44b689")
@@ -219,8 +243,26 @@ async def main():
             assert n == len(result.rows)
             (OUT / (name + ".png")).write_bytes(raw)
             if name == "04-personal":
+                raw, n = list_page(result, 0, top15=True)
+                assert n == min(15, len(result.rows))
+                (OUT / "17-top15.png").write_bytes(raw)
                 view = Pages(result, 1)
                 preview("03-distribution.png", view, view.embed())
+
+    if "--refresh" in sys.argv:
+        # Run the same administrator callback against a disposable copy.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "preview.sqlite3"
+            with maimai_db.connect() as source, closing(sqlite3.connect(path)) as dest:
+                source.backup(dest)
+            i = Mock(response=AsyncMock(), edit_original_response=AsyncMock())
+            i.user.id = bot.BOT_DEVELOPER_ID
+            with patch.object(maimai_db, "DB", path), patch.object(bot, "_song_lookup", index):
+                await bot.refresh_catalogue.callback(i)
+            payload = i.edit_original_response.call_args.kwargs
+            if "embed" not in payload:
+                raise RuntimeError(payload["content"])
+            preview("18-refresh.png", None, payload["embed"], sample=False)
 
     p = example_player()
     for name, pages in [

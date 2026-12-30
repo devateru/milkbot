@@ -28,7 +28,9 @@ COLORS = {
 }
 # Absolute TAP timing errors in frames; MISS is open-ended, shown as a terminal cell.
 FRAMES = (0, 1, 2, 3, 4, 5, 6, 9)
-EDGES = [210 + 143 * i for i in FRAMES] + [1660]
+MISS_WIDTH = 399  # Display width only. MISS has no upper frame bound.
+EDGES = [210 + 143 * i for i in FRAMES]
+EDGES.append(EDGES[-1] + MISS_WIDTH)
 render_lock = threading.Lock()
 pool = ThreadPoolExecutor(max_workers=4)
 
@@ -124,16 +126,14 @@ def loss_cell(draw, left, right, y, loss, tap):
     primary = f"−{float(loss):.4f}%"
     secondary = f"({float(loss / tap):.2f} TAP)"
     width = right - left
-    main, sub = font(36, True), font(20, False)
-    box = main.getbbox(primary, anchor="ls")
-    tail = sub.getbbox(secondary, anchor="ls")
-    gap = 10
-    combined = box[2] - box[0] + gap + tail[2] - tail[0]
-    if combined + 20 <= width:
-        x = round((left + right - combined) / 2)
-        baseline = round(y + 44 - (box[1] + max(box[3], tail[3] + 7)) / 2)
-        draw.text((x - box[0], baseline), primary, font=main, fill=WHITE, anchor="ls")
-        draw.text((x + combined - tail[2], baseline + 7), secondary, font=sub, fill=MUTED, anchor="ls")
+    main, sub = font(36, True), font(17, False)
+    if width >= MISS_WIDTH:
+        # Anchor the decimal in each column, independently of the TAP label.
+        decimal = (left + right) // 2 - 68
+        x = round(decimal - main.getlength(primary.split(".")[0]))
+        draw.text((x, y + 53), primary, font=main, fill=WHITE, anchor="ls")
+        tail = x + main.getbbox(primary, anchor="ls")[2] + 10
+        draw.text((tail, y + 60), secondary, font=sub, fill=MUTED, anchor="ls")
     else:
         text(draw, (left + right) / 2, y + 32, primary, 26, WHITE, width - 10, "center", True)
         text(draw, right - 10, y + 68, secondary, 17, MUTED, width - 18, "right")
@@ -144,27 +144,31 @@ def _note(title, artist, filename, label, level, diff, mapped, raw):
     scores = calculate_note_scores(json.loads(raw))
     tap = scores["per_note"]["tap"]
     accent = COLORS.get(diff, ACCENT)
-    image = canvas(1690, 1096)
+    edge = EDGES[-1]
+    image = canvas(edge + 30, 1096)
     d = ImageDraw.Draw(image, "RGBA")
-    d.rounded_rectangle((30, 25, 1660, 225), 24, PANEL)
+    d.rounded_rectangle((30, 25, edge, 225), 24, PANEL)
     jacket(image, cover(filename), 50, 43, 164)
     text(d, 244, 76, title.strip() or "　(공백)", 48, WHITE, 1060, bold=True)
     text(d, 244, 134, artist, 30, MUTED, 1050)
     text(d, 244, 184, f"TOTAL  {scores['total']:,} NOTES", 26, ACCENT, bold=True)
     tag, constant = label.rsplit(" ", 1)
-    text(d, 1622, 85, tag, 34, accent, 300, "right", True)
-    text(d, 1622, 160, constant, 76, accent, 300, "right", True)
+    text(d, edge - 38, 85, tag, 34, accent, 300, "right", True)
+    text(d, edge - 38, 160, constant, 76, accent, 300, "right", True)
     text(d, 36, 264, "판정별 감점", 32, WHITE, bold=True)
 
     def center(x, y, v, n, c=WHITE, w=160):
         text(d, x, y, v, n, c, w, "center", True)
 
-    d.rounded_rectangle((30, 303, 1660, 866), 16, PANEL)
+    table = image.copy()
+    d = ImageDraw.Draw(table, "RGBA")
+    bounds_table = (30, 303, edge, 866)
+    d.rectangle(bounds_table, PANEL)
     center(120, 343, "오차", 25, MUTED)
     for i, f in enumerate(FRAMES):
         center(EDGES[i], 328, f"{f}F", 24, ACCENT)
         d.line((EDGES[i], 347, EDGES[i], 358), ACCENT, 3)
-    center(1578, 328, "> 9F", 23, MUTED)
+    center((EDGES[7] + edge) // 2, 328, "> 9F", 23, MUTED)
     groups = [
         (0, 1, "CRITICAL\nPERFECT", "#ffdb83"),
         (1, 3, "PERFECT", "#ffd589"),
@@ -176,11 +180,18 @@ def _note(title, artist, filename, label, level, diff, mapped, raw):
         x, x2 = EDGES[start], EDGES[end]
         d.rectangle((x, 359, x2, 425), fill=c)
         for i, part in enumerate(name.splitlines()):
-            center((x + x2) / 2, 392 if start else 378 + i * 27, part, 27 if start else 21, BG, x2 - x - 10)
+            center(
+                (x + x2) / 2,
+                392 if start else 378 + i * 27,
+                part,
+                31 if start == 7 else 27 if start else 21,
+                BG,
+                x2 - x - 10,
+            )
     for r, (kind, count) in enumerate(scores["counts"].items()):
         y = 426 + 88 * r
         if r % 2 == 0:
-            d.rectangle((30, y, 1660, y + 87), (255, 231, 218, 13))
+            d.rectangle((30, y, edge, y + 87), (255, 231, 218, 13))
         center(120, y + 28, kind.upper(), 27, ACCENT if r == 4 else WHITE)
         center(120, y + 62, f"{count}개", 23, MUTED)
         bounds = EDGES if r == 4 else [EDGES[i] for i in (0, 1, 3, 6, 7, 8)]
@@ -196,33 +207,39 @@ def _note(title, artist, filename, label, level, diff, mapped, raw):
                     loss_cell(d, left, right, y, loss, tap)
         for x in bounds:
             d.line((x, y, x, y + 88), LINE, 2)
-        d.line((30, y, 1660, y), LINE, 2)
+        d.line((30, y, edge, y), LINE, 2)
     for i in (2, 4, 5):
         x = EDGES[i]
         for start, end in ((359, 370), (413, 424)):
             d.line((x, start, x, end), "#865575" if i > 2 else "#aa8147", 2)
+    mask = Image.new("L", image.size)
+    ImageDraw.Draw(mask).rounded_rectangle(bounds_table, 16, fill=255)
+    image.paste(table, mask=mask)
+    d = ImageDraw.Draw(image, "RGBA")
     text(d, 36, 908, "랭크별 허용 감점", 31, bold=True)
     for i, (rank, threshold) in enumerate(RANKS.items()):
-        x = 30 + i * 274
+        x = 30 + round(i * (edge - 30 + 16) / 6)
+        right = 30 + round((i + 1) * (edge - 30 + 16) / 6) - 16
         budget = scores["maximum"] - threshold
-        d.rounded_rectangle((x, 940, x + 258, 1038), 15, PANEL)
+        d.rounded_rectangle((x, 940, right, 1038), 15, PANEL)
         allowed = f"{float(budget / tap):.2f} TAP" if budget >= 0 else "달성 불가"
-        center(x + 129, 968, f"{rank} · {allowed}", 24, MEAN if i < 2 else ACCENT, 236)
+        center((x + right) // 2, 968, f"{rank} → {allowed}", 24, MEAN if i < 2 else ACCENT, 236)
         value = rating(level, int(threshold * 10000)) if level and budget >= 0 else "—"
-        center(x + 129, 1010, f"Rating {value}", 21, MUTED, 236)
+        center((x + right) // 2, 1010, f"Rating {value}", 21, MUTED, 236)
     source = (
         ("? 추정 상수   ·   " if label.endswith("?") else "")
         + ("maishift / " if mapped else "")
         + "arcade-songs"
     )
     text(d, 36, 1066, source, 20, MUTED)
-    text(d, 1655, 1066, "Generated by @밀크봇", 22, MUTED, 400, "right")
+    text(d, edge - 5, 1066, "Generated by @밀크봇", 22, MUTED, 400, "right")
     return png(image)
 
 
-def list_page(result, offset, limit=8 * 1024 * 1024):
+def list_page(result, offset, limit=8 * 1024 * 1024, *, top15=False):
     with render_lock:
-        n = min(18, len(result.rows) - offset)
+        end = min(15, len(result.rows)) if top15 else len(result.rows)
+        n = min(18, end - offset)
         mean = result.average
         left, right = 768, 1432
         lines = result.header.splitlines()
@@ -233,7 +250,7 @@ def list_page(result, offset, limit=8 * 1024 * 1024):
             h = bottom + 60
             image = canvas(1640, h)
             d = ImageDraw.Draw(image, "RGBA")
-            text(d, 40, 56, "달성률 분포", 44, WHITE, bold=True)
+            text(d, 40, 56, "달성률 분포 · 상위 15개" if top15 else "달성률 분포", 44, WHITE, bold=True)
             if result.handle:
                 text(d, 1596, 54, "@" + result.handle, 31, ACCENT, 750, "right", True)
             for i, line in enumerate(lines):

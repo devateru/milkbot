@@ -30,21 +30,22 @@ def distribution_embed(result, page):
     return embed
 
 
-async def images(interaction, result, offset=0):
+async def images(interaction, result, offset=0, *, top15=False):
     await interaction.response.defer(ephemeral=True, thinking=True)
+    end = min(len(result.rows), 15) if top15 else len(result.rows)
     files = []
     limit = min(getattr(interaction, "filesize_limit", 8 << 20), 8 << 20)
     try:
-        while offset < len(result.rows) and len(files) < 5:
-            raw, n = await asyncio.to_thread(art.list_page, result, offset, limit)
+        while offset < end and len(files) < 5:
+            raw, n = await asyncio.to_thread(art.list_page, result, offset, limit, top15=top15)
             files.append(discord.File(BytesIO(raw), filename=f"list-{offset + 1}-{offset + n}.png"))
             offset += n
         view = discord.ui.View(timeout=600)
-        if offset < len(result.rows):
+        if offset < end:
             button = discord.ui.Button(label=f"이미지 계속 받기 ({offset + 1}번부터)")
 
             async def more(i):
-                await images(i, result, offset)
+                await images(i, result, offset, top15=top15)
 
             button.callback = more
             view.add_item(button)
@@ -83,7 +84,11 @@ class Pages(discord.ui.View):
         self.page = min((len(self.result.rows) - 1) // 10, self.page + 1)
         await i.response.edit_message(embed=self.embed(), view=self)
 
-    @discord.ui.button(label="전체 리스트 이미지", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="상위 15개 이미지", style=discord.ButtonStyle.primary, row=1)
+    async def top(self, i, b):
+        await images(i, self.result, top15=True)
+
+    @discord.ui.button(label="전체 이미지", style=discord.ButtonStyle.primary, row=1)
     async def full(self, i, b):
         await images(i, self.result)
 

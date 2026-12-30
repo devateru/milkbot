@@ -180,6 +180,24 @@ class Database(unittest.IsolatedAsyncioTestCase):
         with patch("maishift.request", side_effect=api.Unavailable()):
             self.assertEqual(api.public("songs", 10, 0), hits[0])
 
+    def test_refresh_errors_are_safe(self):
+        with (
+            patch.dict(os.environ, MAISHIFT_API_KEY="test"),
+            patch("maishift.pace"),
+            patch("maishift.time.sleep"),
+        ):
+            for failure, reason in [
+                (Mock(status_code=500), "HTTP 500"),
+                (api.requests.Timeout("private"), "응답 시간 초과"),
+            ]:
+                with (
+                    patch("requests.request", side_effect=[failure] * 3),
+                    self.assertRaises(api.Unavailable) as exc,
+                ):
+                    api.public("songs", 10, 60, True, pending={})
+                self.assertEqual(exc.exception.reason, reason)
+                self.assertNotIn("private", str(exc.exception))
+
     async def test_pkce_and_private_cache(self):
         with patch.dict(
             os.environ,
@@ -309,6 +327,80 @@ class Database(unittest.IsolatedAsyncioTestCase):
             links = {b.label: b.url for b in view.children if b.url}
             self.assertEqual(links, {"채보영상": sheet["external"]})
 
+    async def test_admin_refresh(self):
+        with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
+            import bot
+        cmd = bot.tree.get_command("곡db갱신")
+        i = Mock(response=AsyncMock(), edit_original_response=AsyncMock())
+        i.user.id = bot.BOT_DEVELOPER_ID + 1
+        with patch("maimai_db.refresh") as run:
+            await cmd.callback(i)
+            run.assert_not_called()
+            self.assertTrue(i.response.send_message.call_args.kwargs["ephemeral"])
+        i.user.id = bot.BOT_DEVELOPER_ID
+        db.refresh()
+        db.alias_change("a", "별명테스트", 11)
+        manifest = Mock()
+        manifest.json.return_value = {
+            "songs": {"k": {"type": "deluxe", "title": "Title", "artist": "Artist"}},
+            "charts": [{"has_chart_data": False}],
+        }
+        remote = dict(region="intl", version=26, songs=[REMOTE])
+        with (
+            patch.object(bot, "_song_lookup", None),
+            patch("maimai_db.requests.get", return_value=manifest),
+            patch.dict(os.environ, MAISHIFT_API_KEY="test"),
+            patch("maishift.request", return_value=remote) as request,
+        ):
+            await cmd.callback(i)
+            self.assertTrue(i.response.defer.call_args.kwargs["ephemeral"])
+            request.assert_called_once_with("v1/songs?region=intl", 10)
+            embed = i.edit_original_response.call_args.kwargs["embed"]
+            values = {f.name: f.value for f in embed.fields}
+            self.assertEqual(values["마이시프트 매핑"], "1개")
+            self.assertEqual(values["수정된 곡 정보"], "1곡")
+            self.assertTrue(bot._song_lookup.autocomplete("곡제목"))
+            self.assertTrue(bot._song_lookup.autocomplete("별명테스트"))
+            self.assertEqual(db.refresh(force=True, report=True)["modified"], 0)
+            with closing(sqlite3.connect(str(db.DB) + ".lock")) as lock:
+                lock.execute("BEGIN IMMEDIATE")
+                await cmd.callback(i)
+                self.assertIn("사용 중", i.edit_original_response.call_args.kwargs["content"])
+            with patch("maishift.request", side_effect=api.Unavailable("private")):
+                await cmd.callback(i)
+                content = i.edit_original_response.call_args.kwargs["content"]
+                self.assertIn("실패", content)
+                self.assertNotIn("private", content)
+            with (
+                patch("maimai_db.get_data", return_value=([SONG, SONG], 0)),
+                patch("maishift.request", return_value=dict(remote, version=27)),
+            ):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.refresh(force=True, report=True)
+            self.assertEqual(db.cache("songs")[1]["version"], 26)
+            self.assertTrue(db.index().autocomplete("곡제목"))
+
+    def test_modified_and_added_are_distinct(self):
+        second = dict(SONG, songId="b")
+        before = [SONG, second, dict(SONG, songId="c")]
+        with patch("maimai_db.get_data", return_value=(before, 0)):
+            db.refresh()
+        after = [
+            dict(
+                SONG,
+                title="changed",
+                sheets=[dict(SHEET, internalLevelValue=14.3), dict(SHEET, difficulty="expert")],
+            ),
+            dict(second, sheets=[dict(SHEET, type="std")]),
+            dict(SONG, songId="d"),
+        ]
+        with patch("maimai_db.get_data", return_value=(after, 0)):
+            report = db.refresh(report=True)
+            self.assertEqual((report["old_songs"], report["songs"], report["added_songs"]), (3, 3, 1))
+            self.assertEqual((report["old_sheets"], report["sheets"], report["added_sheets"]), (3, 4, 3))
+            self.assertEqual(report["modified"], 2)
+            self.assertEqual(db.refresh(report=True)["modified"], 0)
+
     async def test_notification_commands_and_restart(self):
         with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
             import bot
@@ -400,6 +492,33 @@ class Statistics(unittest.IsolatedAsyncioTestCase):
         with Image.open(BytesIO(art.list_page(result, 0)[0])) as image:
             self.assertEqual(image.getpixel((1100, 265)), ImageColor.getrgb(art.MEAN))
 
+    async def test_top_image_uses_full_mean_and_starts_at_first(self):
+        rows = [
+            (dict(SONG, title=f"곡{k}"), SHEET, 100 if k < 15 else 0, k == 0, 100, 100) for k in range(20)
+        ]
+        result = stats.Result("header", "", rows, "test")
+        view = ui.Pages(result, 1)
+        view.page = 1
+        self.assertEqual([b.label for b in view.children][-2:], ["상위 15개 이미지", "전체 이미지"])
+        i = Mock(response=AsyncMock(), followup=AsyncMock(), filesize_limit=8000000)
+        with patch.object(art, "text", wraps=art.text) as draw:
+            await view.top.callback(i)
+        strings = [call.args[3] for call in draw.call_args_list]
+        self.assertIn("달성률 분포 · 상위 15개", strings)
+        self.assertIn("곡0", strings)
+        self.assertIn("곡14", strings)
+        self.assertNotIn("곡15", strings)
+        self.assertIn("@test", strings)
+        files = i.followup.send.call_args.kwargs["files"]
+        self.assertEqual(len(files), 1)
+        with Image.open(files[0].fp) as im:
+            self.assertEqual(im.getpixel((768 + 498, 265)), ImageColor.getrgb(art.MEAN))
+        self.assertEqual(art.list_page(stats.Result("x", "", rows[:4]), 0, top15=True)[1], 4)
+        self.assertEqual(art.list_page(result, 14, top15=True)[1], 1)
+        await view.full.callback(i)
+        files = i.followup.send.call_args.kwargs["files"]
+        self.assertEqual([f.filename for f in files], ["list-1-18.png", "list-19-20.png"])
+
     async def test_checked_rows_and_paging(self):
         charts = [dict(SONG, title=str(i), sheets=[dict(SHEET, chartId=i)]) for i in range(19)]
         payload = dict(
@@ -475,7 +594,7 @@ class Rendering(unittest.TestCase):
     def test_loss_cell_geometry(self):
         from fractions import Fraction
 
-        for width in (429, 143):
+        for width in (429, 399, 143):
             im = Image.new("RGB", (width + 40, 110))
             draw = ImageDraw.Draw(im)
             with patch.object(draw, "text", wraps=draw.text) as calls:
@@ -488,10 +607,25 @@ class Rendering(unittest.TestCase):
             main, sub = bounds(primary), bounds(secondary)
             self.assertGreater(min(main[0], sub[0]), 20)
             self.assertLess(max(main[2], sub[2]), 20 + width)
-            if width == 429:
-                self.assertAlmostEqual((main[0] + sub[2]) / 2, 20 + width / 2, delta=1)
+            self.assertEqual(secondary.kwargs["font"].size, 17)
+            if width >= 399:
+                self.assertGreater((main[0] + sub[2]) / 2, 20 + width / 2)
+                with patch.object(draw, "text", wraps=draw.text) as other:
+                    art.loss_cell(draw, 20, width + 20, 10, Fraction(1, 75), Fraction(1, 1500))
+                self.assertEqual(other.call_args_list[0].args[0], primary.args[0])
                 self.assertEqual(sub[0] - main[2], 10)
                 self.assertGreater(sub[3], main[3])
                 self.assertGreater(primary.kwargs["font"].size, 26)
             else:
                 self.assertLess(main[3], sub[1])
+
+    def test_miss_and_rounded_mask(self):
+        self.assertEqual(art.EDGES[:-1], [210, 353, 496, 639, 782, 925, 1068, 1497])
+        edge = art.EDGES[-1]
+        self.assertGreater(edge - 1497, 350)
+        counts = dict(SHEET["noteCounts"], **{"break": 0})
+        with Image.open(BytesIO(art.note_image(SONG, dict(SHEET, noteCounts=counts)))) as image:
+            bg = art.canvas(*image.size)
+            for x, y in [(edge, 866), (edge - 2, 864), (edge + 1, 800), (30, 866), (edge, 303)]:
+                self.assertEqual(image.getpixel((x, y)), bg.getpixel((x, y)))
+            self.assertNotEqual(image.getpixel((edge - 16, 850)), bg.getpixel((edge - 16, 850)))

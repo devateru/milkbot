@@ -24,7 +24,7 @@ import mai_calculator as calc
 import rating_ui as ui
 from song_filter import SongFilterView, SongModal, FilterState
 
-OUT = Path("previews/v4")
+OUT = Path("previews/public" if "--public" in sys.argv else "previews/v4")
 BG = "#292b30"
 CARD = "#222429"
 FG = "#f4f5f8"
@@ -190,9 +190,109 @@ def preview(filename, view, embed=None, message="", song=None, *, sample=True):
     im.crop((0, 0, w, y + 24)).save(OUT / filename)
 
 
+async def public_previews(index):
+    """Use the command callbacks with a synthetic public profile and real chart labels."""
+    import maishift
+    from song_lookup import SongLookup
+
+    charts, songs, records = {}, [], []
+    best = {"new": [], "old": []}
+    for song in index.songs:
+        for s in song["sheets"]:
+            if s["type"] == "utage":
+                continue
+            group = s["era"]
+            level = round(10 * s["internalLevelValue"])
+            featured = song["title"] == "OV3RCLOCK" and s["difficulty"] == "master"
+            if (
+                not featured
+                and level < 149
+                and not (140 <= level <= 145 and len(best[group]) < calc.LIMITS[group])
+            ):
+                continue
+            k = 1 + len(songs)
+            songs.append(dict(song, sheets=[dict(s, chartId=k)]))
+            kind = "DX" if s["type"] == "dx" else "STANDARD"
+            diff = s["difficulty"].upper().replace("REMASTER", "Re:MASTER")
+            charts[k] = calc.Chart(k, group, level, song["title"], f"{kind} {diff}")
+            if featured:
+                score = 1001000
+            elif level >= 149:
+                score = (calc.CAP, 999000, 1000000)[k % 3]
+            else:
+                score = 1000000
+            best[group].append(k)
+            records.append(
+                dict(
+                    chartId=k,
+                    title=song["title"],
+                    type=kind,
+                    difficulty=diff,
+                    internalLevel=level,
+                    achievement=score,
+                    rating=calc.rating(level, score),
+                    combo="PLAYED",
+                )
+            )
+    for group, limit in calc.LIMITS.items():
+        best[group] = sorted(best[group], key=lambda k: -records[k - 1]["rating"])[:limit]
+    current = sum(records[k - 1]["rating"] for keys in best.values() for k in keys)
+    shared = dict(handle="milk_test", region="intl")
+    profile = dict(shared, profile=dict(rating=current))
+    response = dict(shared, version=26, syncedAt="2026-12-01T08:30:00Z", records=records, best=best)
+    buckets = dict(
+        band={"from": 15500, "to": 15750},
+        charts=[
+            dict(
+                chartId=k,
+                suppressed=False,
+                players=137,
+                counts=dict.fromkeys(stats.LOWER, 0) | {"SSS": (k * 17) % 130},
+            )
+            for k in charts
+        ],
+    )
+    i = Mock(response=AsyncMock(), followup=AsyncMock(), edit_original_response=AsyncMock())
+    i.user.id = 1
+    with (
+        patch.object(bot, "_song_lookup", SongLookup(songs, [])),
+        patch.object(maishift, "profiles", {}),
+        patch.object(maishift, "request", side_effect=[profile, response] * 4),
+        patch.object(maishift, "public", return_value=buckets),
+        patch.object(maimai_db, "cache", return_value=(0, {"version": 26})),
+        patch.object(calc, "catalogue", return_value=charts),
+    ):
+        cmd = bot.tree.get_command
+        handle = maishift.BASE + "/profile/milk_test"
+        await cmd("마이시프트").get_command("기록").callback(i, handle=handle)
+        preview("records.png", None, i.followup.send.call_args.kwargs["embed"])
+        await cmd("달성률분포").callback(i, handle=handle)
+        modal = i.response.send_modal.call_args.args[0]
+        components = modal.to_dict()["components"]
+        for item, value in zip(components, ["14.9~15.0", "15500", "15750", ["SSS+"], ["all"]]):
+            item["component"]["values" if isinstance(value, list) else "value"] = value
+        modal._refresh(i, components, {})
+        await modal.on_submit(i)
+        payload = i.followup.send.call_args.kwargs
+        view = payload["view"]
+        preview("distribution.png", view, payload["embed"])
+        for name, top in [("top15", True), ("list", False)]:
+            raw, n = list_page(view.result, 0, top15=top)
+            assert n == (min(15, len(view.result.rows)) if top else len(view.result.rows))
+            (OUT / f"{name}.png").write_bytes(raw)
+        await cmd("레이팅계산").callback(i, song="OV3RCLOCK", handle=handle)
+        payload = i.edit_original_response.call_args.kwargs
+        preview("rating.png", payload["view"], payload["embed"])
+        await cmd("딱코계산").callback(i, current + 2, handle=handle)
+        payload = i.edit_original_response.call_args.kwargs
+        preview("exact.png", payload["view"], payload["embed"])
+
+
 async def main():
     OUT.mkdir(exist_ok=True, parents=True)
     index = maimai_db.index()
+    if "--public" in sys.argv:
+        return await public_previews(index)
     for n, title in enumerate(["OV3RCLOCK", "Glorious Crown"]):
         song, s, _ = index.select(index.resolve_selection(title))
         args = dict(user_id=1, current_chart=song, current_p1_sheet=s)

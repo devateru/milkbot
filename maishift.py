@@ -9,7 +9,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from urllib.parse import urlencode, quote, urlsplit
+from urllib.parse import urlencode, quote, unquote, urlsplit
 
 from aiohttp import web
 from cryptography.fernet import Fernet, InvalidToken
@@ -24,6 +24,10 @@ accounts = [threading.Lock() for _ in range(32)]
 slots = threading.BoundedSemaphore(3)
 pending = {}
 NOTICE = "maishift 데이터"
+NO_PUBLIC = "비공개이거나 존재하지 않는 프로필 또는 공개된 국제판 기록이 없는 계정입니다."
+ONE_TARGET = "유저와 핸들 중 하나만 입력하세요."
+profiles = {}
+profile_lock = threading.Lock()
 
 
 class Unavailable(ValueError):
@@ -65,6 +69,10 @@ def request(path, cost, token=None, form=None):
     headers = {"X-API-Key": key}
     if token:
         headers["Authorization"] = "Bearer " + token
+    # Public profile and level queries can take over 40 seconds on a cold cache.
+    timeout = 50 if path.startswith(("v1/profiles/", "v1/stats/level-charts?")) else 15
+    if path.startswith("v1/songs?"):
+        timeout = 30
     failure = None
     with slots:
         for attempt in range(3):
@@ -75,7 +83,7 @@ def request(path, cost, token=None, form=None):
                     BASE + "/api/" + path,
                     headers=headers,
                     data=form,
-                    timeout=(4, 30 if path.startswith("v1/songs?") else 15),
+                    timeout=(4, timeout),
                     allow_redirects=False,
                 )
                 failure = f"HTTP {r.status_code}"
@@ -86,6 +94,13 @@ def request(path, cost, token=None, form=None):
                     return {}
                 if r.status_code == 200:
                     return r.json()
+                if path.startswith("v1/profiles/") and r.status_code in (403, 404):
+                    if (
+                        r.status_code == 403
+                        and r.json().get("error", {}).get("code") == "app_suspended"
+                    ):
+                        raise ValueError("마이시프트 앱 이용이 정지되었습니다. 관리자에게 문의하세요.")
+                    raise ValueError(NO_PUBLIC)
                 if r.status_code in (400, 401) and (token or form):
                     error = r.json().get("error")
                     code = error.get("code") if isinstance(error, dict) else error
@@ -156,6 +171,7 @@ def users():
         db.execute(
             "CREATE TABLE IF NOT EXISTS accounts(uid INTEGER PRIMARY KEY, player TEXT UNIQUE, secret BLOB)"
         )
+        db.execute("CREATE TABLE IF NOT EXISTS mentions(uid INTEGER PRIMARY KEY, handle BLOB)")
         yield db
 
 
@@ -168,6 +184,11 @@ def save(uid, session):
                 DO UPDATE SET player=excluded.player, secret=excluded.secret""",
                 (uid, hashlib.sha256(session["id"].encode()).hexdigest(), value),
             )
+            if session.get("handle"):
+                handle = cipher().encrypt(session["handle"].encode())
+                db.execute("REPLACE INTO mentions VALUES(?,?)", (uid, handle))
+            else:
+                db.execute("DELETE FROM mentions WHERE uid=?", (uid,))
         except sqlite3.IntegrityError:
             raise ValueError("이미 다른 Discord 계정에 연결된 계정입니다.") from None
 
@@ -191,6 +212,7 @@ def exchange(**form):
 
 def forget(uid):
     with users() as db:
+        db.execute("DELETE FROM mentions WHERE uid=?", (uid,))
         db.execute("DELETE FROM accounts WHERE uid=?", (uid,))
 
 
@@ -218,8 +240,10 @@ def expire_records():
             if now - max(session.get("checked", 0), session.get("cached", 0)) < 86400:
                 continue
             try:
-                if not refresh_access(uid, session):
-                    request("v1/me?region=intl", 5, session["access"])
+                refresh_access(uid, session)
+                me = request("v1/me?region=intl", 5, session["access"])
+                if "handle" in session and me.get("playerId") == session["id"]:
+                    session["handle"] = me.get("handle")
             except Revoked:
                 forget(uid)
                 continue
@@ -259,6 +283,8 @@ def player(uid, refresh=False):
                 best=records["best"],
             )
             session.update(data=data, cached=time.time())
+            if "handle" in session:
+                session["handle"] = me.get("handle")
             save(uid, session)
             return data
         except (TypeError, KeyError):
@@ -270,6 +296,108 @@ def player(uid, refresh=False):
             if old and time.time() - session["cached"] < 86400:
                 return dict(old, stale=True)
             raise
+
+
+def parse_handle(value):
+    value = value.strip()
+    error = "마이시프트 핸들 또는 https://maimai.shiftpsh.com/profile/핸들 형식으로 입력하세요."
+    if "/" in value:
+        try:
+            url = urlsplit(value)
+        except ValueError:
+            raise ValueError(error) from None
+        parts = url.path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] in ("ko", "en", "ja", "zh", "zh-TW", "zh-CN"):
+            parts = parts[1:]
+        if (
+            url.scheme != "https"
+            or url.netloc.lower() != "maimai.shiftpsh.com"
+            or len(parts) != 2
+            or parts[0] != "profile"
+        ):
+            raise ValueError(error)
+        value = unquote(parts[1])
+    else:
+        value = value.removeprefix("@")
+    if (
+        not 1 <= len(value) <= 32
+        or value in (".", "..")
+        or not all(c.isalnum() or c in "._-" for c in value)
+    ):
+        raise ValueError(error)
+    return value
+
+
+def expire_profiles():
+    with profile_lock:
+        for key, (stamp, _) in list(profiles.items()):
+            if time.monotonic() - stamp >= 60:
+                del profiles[key]
+
+
+def public_player(handle, refresh=False):
+    # Only public endpoints. Never persist these responses or fall back to stale records.
+    path = "v1/profiles/" + quote(handle, safe="")
+    ttl = min(10 if refresh else 60, int(os.getenv("MAISHIFT_PLAYER_TTL", 600)))
+    with locks[hash(path) % len(locks)]:
+        with profile_lock:
+            cached = profiles.get(handle)
+            if cached and time.monotonic() - cached[0] < ttl:
+                return cached[1]
+            profiles.pop(handle, None)
+        me = request(path + "?region=intl", 5)
+        if (
+            not isinstance(me, dict)
+            or not isinstance(me.get("profile"), dict)
+            or me.get("region") != "intl"
+            or me.get("handle") != handle
+        ):
+            raise ValueError(NO_PUBLIC)
+        data = request(path + "/records?region=intl", 10)
+        if (
+            not isinstance(data, dict)
+            or data.get("handle") != handle
+            or data.get("region") != "intl"
+            or not data.get("records")
+        ):
+            raise ValueError(NO_PUBLIC)
+        if (
+            not isinstance(me["profile"].get("rating"), int)
+            or not data.get("syncedAt")
+            or not isinstance(data["records"], list)
+            or not all(
+                isinstance(r, dict)
+                and {"chartId", "title", "type", "difficulty", "internalLevel", "achievement", "rating"}
+                <= r.keys()
+                for r in data["records"]
+            )
+            or not isinstance(data.get("best"), dict)
+            or not all(isinstance(data["best"].get(k), list) for k in ("old", "new"))
+        ):
+            raise ValueError("공개 기록 정보가 불완전합니다. 나중에 다시 시도하세요.")
+        data = dict(data, rating=me["profile"]["rating"])
+        with profile_lock:
+            if len(profiles) >= 16:
+                profiles.pop(next(iter(profiles)))
+            profiles[handle] = (time.monotonic(), data)
+        return data
+
+
+def target_player(uid, user=None, handle="", *, refresh=False):
+    if user is not None:
+        if handle:
+            raise ValueError(ONE_TARGET)
+        with users() as db:
+            row = db.execute("SELECT handle FROM mentions WHERE uid=?", (user.id,)).fetchone()
+        if not row:
+            raise ValueError("연동된 공개 핸들이 없습니다. 마이시프트 핸들을 직접 입력하세요.")
+        try:
+            handle = cipher().decrypt(row[0]).decode()
+        except InvalidToken:
+            raise ValueError("연동 정보를 확인할 수 없습니다. 핸들을 직접 입력하세요.") from None
+    if handle:
+        return public_player(parse_handle(handle), refresh)
+    return player(uid, refresh=refresh)
 
 
 def unlink(uid):
@@ -355,7 +483,8 @@ def finish(item):
         )
         try:
             session["checked"] = time.time()
-            session["id"] = request("v1/me?region=intl", 5, session["access"])["playerId"]
+            me = request("v1/me?region=intl", 5, session["access"])
+            session.update(id=me["playerId"], handle=me.get("handle"))
             save(uid, session)
         except Exception:
             request("oauth/revoke", 1, form={"token": session["refresh"]})

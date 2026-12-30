@@ -323,7 +323,12 @@ def register(tree, index, autocomplete):
     @tree.command(name="레이팅계산", description="상수 또는 곡으로 단곡 레이팅과 전체 상승량을 계산합니다.")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    @app_commands.rename(song="곡제목", difficulty="난이도", constant="상수")
+    @app_commands.rename(
+        song="곡제목", difficulty="난이도", constant="상수", user="유저", handle="핸들"
+    )
+    @app_commands.describe(
+        user="공개 기록을 조회할 Discord 사용자", handle="마이시프트 핸들 또는 프로필 URL"
+    )
     @app_commands.choices(
         difficulty=[
             app_commands.Choice(name="Re:MASTER" if k == "remaster" else k.upper(), value=k)
@@ -331,19 +336,29 @@ def register(tree, index, autocomplete):
         ]
     )
     async def compute(
-        i: discord.Interaction, song: str = "", difficulty: str = "", constant: float | None = None
+        i: discord.Interaction,
+        song: str = "",
+        difficulty: str = "",
+        constant: float | None = None,
+        user: discord.User | None = None,
+        handle: str = "",
     ):
         await i.response.defer(ephemeral=True, thinking=True)
         try:
+            if user is not None and handle:
+                raise ValueError(maishift.ONE_TARGET)
             chart, s, level = choose(index(), song, difficulty, constant)
-            data = await asyncio.to_thread(maishift.player, i.user.id)
+            data = await asyncio.to_thread(maishift.target_player, i.user.id, user, handle)
             player = None
             warning = None
+            if data and index() is None:
+                raise ValueError("곡 데이터를 준비 중입니다.")
             if data and index():
                 try:
                     player = await asyncio.to_thread(build_player, index(), data)
                 except ValueError as exc:
-                    warning = f"개인 예측 생략 · {exc}"
+                    label = f"@{data['handle']} · " if data.get("handle") else ""
+                    warning = f"{label}개인 예측 생략 · {exc}"
             pages = await asyncio.to_thread(rating_pages, level, chart, s, player)
             await i.edit_original_response(content=warning, embed=pages[0], view=Pager(pages))
         except ValueError as e:
@@ -354,18 +369,29 @@ def register(tree, index, autocomplete):
     @tree.command(name="딱코계산", description="개인 기록으로 목표 레이팅에 맞는 플레이 조합을 찾습니다.")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    @app_commands.rename(target="목표레이팅")
-    async def exact(i: discord.Interaction, target: app_commands.Range[int, 1]):
+    @app_commands.rename(target="목표레이팅", user="유저", handle="핸들")
+    @app_commands.describe(
+        user="공개 기록을 조회할 Discord 사용자", handle="마이시프트 핸들 또는 프로필 URL"
+    )
+    async def exact(
+        i: discord.Interaction,
+        target: app_commands.Range[int, 1],
+        user: discord.User | None = None,
+        handle: str = "",
+    ):
         await i.response.defer(ephemeral=True, thinking=True)
         try:
-            data = await asyncio.to_thread(maishift.player, i.user.id, refresh=True)
+            data = await asyncio.to_thread(
+                maishift.target_player, i.user.id, user, handle, refresh=True
+            )
             if not data:
-                raise ValueError("/마이시프트 연동 후 사용하세요.")
+                raise ValueError("/마이시프트 연동을 실행하거나 공개 핸들을 입력하세요.")
             if not isinstance(data.get("rating"), int):
                 raise ValueError("현재 레이팅 정보가 없습니다.")
             if data["rating"] >= target and not data.get("stale"):
+                label = f"@{data['handle']} · " if data.get("handle") else ""
                 return await i.edit_original_response(
-                    content=f"이미 달성했습니다. 현재 {data['rating']} · 목표 {target}\n{maishift.NOTICE}"
+                    content=f"{label}이미 달성했습니다. 현재 {data['rating']} · 목표 {target}\n{maishift.NOTICE}"
                 )
             if index() is None:
                 raise ValueError("곡 데이터를 준비 중입니다.")

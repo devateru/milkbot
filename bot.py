@@ -125,6 +125,7 @@ async def keep_song_lookup_updated():
     cleanup = 0
     interval = max(300, int(os.getenv("MAIMAI_REFRESH", 21600)))
     while not client.is_closed():
+        maishift.expire_profiles()
         if maishift.configured() and time.monotonic() >= cleanup:
             cleanup = time.monotonic() + 3600
             try:

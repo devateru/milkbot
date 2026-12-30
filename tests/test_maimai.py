@@ -102,6 +102,7 @@ class Database(unittest.IsolatedAsyncioTestCase):
                 os.environ, dict(MAISHIFT_API_KEY="", MAISHIFT_TOKEN_KEY=Fernet.generate_key().decode())
             )
         )
+        self.enterContext(patch.object(api, "profiles", {}))
         db.migrate()
         db.save_cache("manifest", dict(charts=[], songs={}))
         self.enterContext(patch("maimai_db.get_data", return_value=([SONG], 0)))
@@ -278,6 +279,213 @@ class Database(unittest.IsolatedAsyncioTestCase):
         with patch("maishift.request", side_effect=api.Revoked):
             api.expire_records()
         self.assertIsNone(api.load(4))
+
+    def public_data(self):
+        profile = dict(handle="example", region="intl", profile=dict(rating=319))
+        records = dict(
+            handle="example",
+            region="intl",
+            syncedAt="2026-12-01T00:00:00Z",
+            version=26,
+            best=dict(new=[33], old=[]),
+            records=[
+                dict(
+                    chartId=33,
+                    internalLevel=148,
+                    title="Title",
+                    difficulty="MASTER",
+                    type="DX",
+                    combo="PLAYED",
+                    achievement=1000000,
+                    rating=319,
+                )
+            ],
+        )
+        return profile, records
+
+    def test_profile_urls(self):
+        for value in (
+            "example",
+            "@example",
+            api.BASE + "/profile/example/",
+            api.BASE + "/ko/profile/%65xample?region=jp#records",
+        ):
+            self.assertEqual(api.parse_handle(value), "example")
+        for value in (
+            " ",
+            "x" * 33,
+            "../me",
+            api.BASE + "/profile/%2F",
+            api.BASE + "/profile/..",
+            api.BASE + ".example/profile/x",
+            api.BASE + "/songs/x",
+            "https://[x",
+        ):
+            with self.assertRaises(ValueError):
+                api.parse_handle(value)
+
+    async def test_public_only_with_api_key_and_coalescing(self):
+        responses = []
+        for data in self.public_data():
+            r = Mock(status_code=200)
+            r.json.return_value = data
+            responses.append(r)
+        with (
+            patch.dict(os.environ, {"MAISHIFT_API_KEY": "test"}, clear=True),
+            patch("requests.request", side_effect=responses) as get,
+            patch("maishift.load", side_effect=AssertionError),
+            patch("maishift.pace") as pace,
+        ):
+            results = await asyncio.gather(
+                *(
+                    asyncio.to_thread(api.target_player, uid, handle=api.BASE + "/profile/example")
+                    for uid in range(5)
+                )
+            )
+            self.assertTrue(all(d["handle"] == "example" and d["rating"] == 319 for d in results))
+            self.assertEqual([c.args[0] for c in pace.call_args_list], [5, 10])
+            for call, suffix in zip(get.call_args_list, ("", "/records")):
+                self.assertEqual(
+                    call.args[1], api.BASE + "/api/v1/profiles/example" + suffix + "?region=intl"
+                )
+                self.assertEqual(call.kwargs["headers"], {"X-API-Key": "test"})
+            with patch("maishift.time.monotonic", return_value=api.profiles["example"][0] + 61):
+                api.expire_profiles()
+                self.assertFalse(api.profiles)
+
+    def test_mention_no_token_access(self):
+        user = Mock(id=43)
+        with patch("maishift.player", return_value=None) as own:
+            self.assertIsNone(api.target_player(7))
+            own.assert_called_once_with(7, refresh=False)
+        with self.assertRaisesRegex(ValueError, "하나만"):
+            api.target_player(7, user, "example")
+        with self.assertRaisesRegex(ValueError, "직접 입력"):
+            api.target_player(7, user)
+        api.save(43, dict(id="owner", handle="example", access="private", refresh="private"))
+        with api.users() as conn:
+            self.assertNotIn(b"example", conn.execute("SELECT handle FROM mentions").fetchone()[0])
+        with (
+            patch("maishift.load", side_effect=AssertionError),
+            patch("maishift.request", side_effect=self.public_data()) as request,
+        ):
+            self.assertEqual(api.target_player(7, user)["rating"], 319)
+            self.assertEqual(request.call_count, 2)
+            for call in request.call_args_list:
+                self.assertEqual(len(call.args), 2)
+                self.assertFalse(call.kwargs)
+        with patch("maishift.request"):
+            api.unlink(43)
+        with self.assertRaisesRegex(ValueError, "직접 입력"):
+            api.target_player(7, user)
+
+    def test_no_private_fallback(self):
+        profile, records = self.public_data()
+        for status in (403, 404):
+            response = Mock(status_code=status)
+            response.json.return_value = {"error": {"code": "not_public"}}
+            with (
+                patch.dict(os.environ, MAISHIFT_API_KEY="test"),
+                patch("requests.request", return_value=response),
+                self.assertRaisesRegex(ValueError, "비공개"),
+            ):
+                api.target_player(7, handle="example")
+        for bad in (
+            dict(records, records=[]),
+            dict(records, region="jp"),
+            dict(records, handle="other"),
+        ):
+            with (
+                patch("maishift.request", side_effect=[profile, bad]),
+                self.assertRaisesRegex(ValueError, "비공개"),
+            ):
+                api.target_player(7, handle="example")
+        self.assertFalse(api.profiles)
+
+    async def test_automatic_public_distribution(self):
+        with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
+            import bot
+        profile, records = self.public_data()
+        profile["profile"]["rating"] = 15740
+        records.update(
+            best=dict(new=list(range(15)), old=list(range(15, 50))),
+            records=[dict(records["records"][0], chartId=k, rating=312 if k < 15 else 318)
+                     for k in range(50)],
+        )
+        i = Mock(response=AsyncMock(), followup=AsyncMock())
+        i.user.id = 7
+        api.save(43, dict(id="owner", handle="example"))
+        song = dict(SONG, sheets=[dict(SHEET, chartId=1)])
+        with (
+            patch.object(bot, "_song_lookup", SongLookup([song], [])),
+            patch("maishift.request", side_effect=[profile, records]),
+            patch("maishift.public", side_effect=[
+                dict(band={"from": a, "to": a+250}, charts=[]) for a in (15500, 15750)
+            ]),
+        ):
+            await bot.tree.get_command("달성률분포").callback(i, options=False, user=Mock(id=43))
+            result = i.followup.send.call_args.kwargs["view"].result
+            self.assertEqual(result.handle, "example")
+            self.assertIn("15740~15990", result.header)
+            self.assertIn("13.9~14.4", result.header)
+            self.assertIn("14.2~14.7", result.header)
+
+    async def test_public_callbacks(self):
+        with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
+            import bot
+        tree = bot.tree
+        group = tree.get_command("마이시프트")
+        for name in ("연동", "해제"):
+            self.assertFalse(group.get_command(name).parameters)
+        commands = [tree.get_command(n) for n in ("달성률분포", "레이팅계산", "딱코계산")]
+        commands.append(group.get_command("기록"))
+        i = Mock(response=AsyncMock(), followup=AsyncMock(), edit_original_response=AsyncMock())
+        i.user.id = 7
+        song, _ = merged([SONG], [REMOTE])
+        db.save_cache("songs", dict(region="intl", version=26, songs=[REMOTE]))
+        with (
+            patch.object(bot, "_song_lookup", SongLookup([song], [])),
+            patch("maishift.request", side_effect=self.public_data()) as get,
+            patch("maishift.player", side_effect=AssertionError),
+        ):
+            for cmd in commands:
+                self.assertEqual([p.display_name for p in cmd.parameters[-2:]], ["유저", "핸들"])
+            await commands[0].callback(i, user=Mock(id=1), handle="example")
+            self.assertIn("하나만", i.response.send_message.call_args.args[0])
+            await commands[0].callback(i, handle=api.BASE + "/profile/example")
+            modal = i.response.send_modal.call_args.args[0]
+            components = modal.to_dict()["components"]
+            for item, val in zip(components, ["14.8~14.8", "15500", "15750", ["SSS"], ["all"]]):
+                item["component"]["values" if isinstance(val, list) else "value"] = val
+            modal._refresh(i, components, {})
+            with patch(
+                "maishift.public", return_value=dict(band={"from": 15500, "to": 15750}, charts=[])
+            ):
+                await modal.on_submit(i)
+            reply = i.followup.send.call_args.kwargs
+            self.assertTrue(reply["ephemeral"])
+            self.assertEqual(reply["view"].uid, 7)
+            self.assertEqual(reply["view"].result.handle, "example")
+            self.assertIn("@example", reply["embed"].title)
+            self.assertIn("☑", reply["embed"].fields[0].name)
+            await commands[1].callback(i, song="Title", handle="example")
+            embed = i.edit_original_response.call_args.kwargs["embed"]
+            self.assertIn("@example", embed.description)
+            self.assertIn("B15 편입", embed.description)
+            await commands[2].callback(i, 320, handle="example")
+            reply = i.edit_original_response.call_args.kwargs
+            self.assertIn("@example", reply["embed"].title)
+            self.assertIn("(+1)", reply["embed"].fields[0].value)
+            await reply["view"].plus.callback(i)
+            self.assertEqual(i.edit_original_response.call_args.kwargs["view"].max_ap, 1)
+            await commands[3].callback(i, handle="example")
+            reply = i.followup.send.call_args.kwargs
+            self.assertIn("@example", reply["embed"].title)
+            self.assertIn("Title", reply["file"].fp.read().decode("utf-8-sig"))
+            self.assertEqual(get.call_count, 2)
+            with patch("maishift.target_player", side_effect=ValueError(api.NO_PUBLIC)):
+                await modal.on_submit(i)
+                self.assertIn("비공개", i.followup.send.call_args.args[0])
 
     async def test_rating_commands(self):
         with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):

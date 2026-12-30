@@ -12,7 +12,8 @@ import maishift
 
 
 def distribution_embed(result, page):
-    embed = discord.Embed(title="달성률 분포", description=result.header, color=0xFA957E)
+    title = "달성률 분포" + (f" · @{result.handle}" if result.handle else "")
+    embed = discord.Embed(title=title, description=result.header, color=0xFA957E)
     for song, s, ratio, checked, _, _ in result.rows[page * 10 : page * 10 + 10]:
         n = round((ratio or 0) * 12 / 100)
         bar = "█" * n + "░" * (12 - n)
@@ -93,15 +94,15 @@ class Pages(discord.ui.View):
         await images(i, self.result)
 
 
-async def distribute(i, index, *values):
+async def distribute(i, index, *values, user=None, handle=""):
     await i.response.defer(thinking=True, ephemeral=True)
     try:
         if index is None:
             raise ValueError("곡 데이터를 준비 중입니다.")
         try:
-            data = await asyncio.to_thread(maishift.player, i.user.id)
+            data = await asyncio.to_thread(maishift.target_player, i.user.id, user, handle)
         except ValueError:
-            if not values or not all(values[:3]):
+            if user is not None or handle or not values or not all(values[:3]):
                 raise
             data = None
         options = stats.filters(data, *values)
@@ -113,9 +114,11 @@ async def distribute(i, index, *values):
 
 
 class DistributionModal(discord.ui.Modal, title="달성률분포 필터"):
-    def __init__(self, index):
+    def __init__(self, index, user=None, handle=""):
         super().__init__(timeout=300)
         self.index = index
+        self.user = user
+        self.handle = handle
         for name, hint, n in [
             ("채보 상수 범위", "13.9~14.2", 12),
             ("최소 레이팅", "15740", 5),
@@ -124,7 +127,7 @@ class DistributionModal(discord.ui.Modal, title="달성률분포 필터"):
             self.add_item(
                 discord.ui.Label(
                     text=name,
-                    description="연동 시 비우면 자동 계산",
+                    description="기록이 있으면 빈칸은 자동 계산",
                     component=discord.ui.TextInput(required=False, placeholder=hint, max_length=n),
                 )
             )
@@ -144,7 +147,12 @@ class DistributionModal(discord.ui.Modal, title="달성률분포 필터"):
     async def on_submit(self, i):
         fields = [label.component for label in self.children]
         await distribute(
-            i, self.index, *(f.value.strip() for f in fields[:3]), *(f.values[0] for f in fields[3:])
+            i,
+            self.index,
+            *(f.value.strip() for f in fields[:3]),
+            *(f.values[0] for f in fields[3:]),
+            user=self.user,
+            handle=self.handle,
         )
 
 
@@ -184,16 +192,23 @@ def register(tree, index, ready):
     @tree.command(name="달성률분포", description="국제판 레이팅 구간별 달성률을 비교합니다.")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    @app_commands.rename(options="옵션")
-    async def distribution(i: discord.Interaction, options: bool = True):
+    @app_commands.rename(options="옵션", user="유저", handle="핸들")
+    @app_commands.describe(
+        user="공개 기록을 조회할 Discord 사용자", handle="마이시프트 핸들 또는 프로필 URL"
+    )
+    async def distribution(
+        i: discord.Interaction, options: bool = True, user: discord.User | None = None, handle: str = ""
+    ):
+        if user is not None and handle:
+            return await i.response.send_message(maishift.ONE_TARGET, ephemeral=True)
         if options:
-            await i.response.send_modal(DistributionModal(index()))
+            await i.response.send_modal(DistributionModal(index(), user, handle))
         else:
-            await distribute(i, index())
+            await distribute(i, index(), user=user, handle=handle)
 
     group = app_commands.Group(
         name="마이시프트",
-        description="내 마이시프트 계정",
+        description="마이시프트 계정 연동과 기록 조회",
         allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
         allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=True, private_channel=True),
     )
@@ -206,6 +221,7 @@ def register(tree, index, ready):
             return
         await i.response.send_message(
             "마이시프트에서 인증한 다음 확인 번호를 입력하세요. 링크와 번호를 공유하지 마세요.\n"
+            "연동하면 다른 사용자가 Discord에서 회원님을 지정해 연동된 핸들과 마이시프트 공개 기록을 조회할 수 있습니다. 비공개 기록은 본인만 볼 수 있습니다.\n"
             "레이팅 계산과 개인 기록 비교에 사용합니다. 인증 정보와 기록은 암호화하며 기록은 약 하루 보관합니다. "
             "/마이시프트 해제로 삭제할 수 있습니다.\n" + maishift.NOTICE,
             view=Link(i.user.id),
@@ -225,13 +241,18 @@ def register(tree, index, ready):
         await i.followup.send(reply, ephemeral=True)
 
     @group.command(name="기록", description="현재 레이팅과 B35·B15 또는 곡별 달성률을 조회합니다.")
-    @app_commands.rename(song="곡")
-    async def records(i: discord.Interaction, song: str = ""):
+    @app_commands.rename(song="곡", user="유저", handle="핸들")
+    @app_commands.describe(
+        user="공개 기록을 조회할 Discord 사용자", handle="마이시프트 핸들 또는 프로필 URL"
+    )
+    async def records(
+        i: discord.Interaction, song: str = "", user: discord.User | None = None, handle: str = ""
+    ):
         await i.response.defer(ephemeral=True, thinking=True)
         try:
-            data = await asyncio.to_thread(maishift.player, i.user.id)
+            data = await asyncio.to_thread(maishift.target_player, i.user.id, user, handle)
             if not data:
-                raise ValueError("/마이시프트 연동을 먼저 실행하세요.")
+                raise ValueError("/마이시프트 연동을 실행하거나 공개 핸들을 입력하세요.")
             rows = {r["chartId"]: r for r in data["records"]}
             if song:
                 from song_lookup import normalize
@@ -250,20 +271,31 @@ def register(tree, index, ready):
                 ]
             else:
                 groups = [("B35", data["best"]["old"]), ("B15", data["best"]["new"])]
-            lines = [
-                f"레이팅 {data['rating']} · {data['syncedAt']}" + (" · 캐시" if data.get("stale") else "")
-            ]
+            title = "마이시프트 기록" + (f" · @{data['handle']}" if data.get("handle") else "")
+            summary = f"레이팅 {data['rating']} · {data['syncedAt']}" + (
+                " · 캐시" if data.get("stale") else ""
+            )
+            embed = discord.Embed(title=title, description=summary, color=0xFA957E)
+            lines = [title, summary]
             for name, keys in groups:
                 lines.append("\n" + name)
+                top = []
                 for k in keys:
                     if k in rows:
                         r = rows[k]
-                        lines.append(
-                            f"{r['title']} · {r['type']} {r['difficulty']} {r['internalLevel'] / 10:.1f} · {r['achievement'] / 10000:.4f}% · {r['rating']}"
-                        )
+                        info = f"{r['type']} {r['difficulty']} {r['internalLevel'] / 10:.1f} · {r['achievement'] / 10000:.4f}% · {r['rating']}"
+                        lines.append(f"{r['title']} · {info}")
+                        if len(top) < 3:
+                            top.append(f"{discord.utils.escape_markdown(r['title'][:80])} · {info}")
+                embed.add_field(
+                    name=name, value="\n".join(top) or "해당 기록이 없습니다.", inline=False
+                )
+            embed.set_footer(text="전체 기록은 첨부 파일에서 확인하세요 · " + maishift.NOTICE)
             await i.followup.send(
-                lines[0] + "\n" + maishift.NOTICE,
-                file=discord.File(BytesIO("\n".join(lines).encode("utf-8-sig")), filename="records.txt"),
+                embed=embed,
+                file=discord.File(
+                    BytesIO("\n".join(lines).encode("utf-8-sig")), filename="records.txt"
+                ),
                 ephemeral=True,
             )
         except ValueError as e:

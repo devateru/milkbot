@@ -281,7 +281,7 @@ async def public_previews(index):
             assert n == (min(15, len(view.result.rows)) if top else len(view.result.rows))
             (OUT / f"{name}.png").write_bytes(raw)
         await cmd("레이팅계산").callback(i, song="OV3RCLOCK", handle=handle)
-        payload = i.followup.send.call_args.kwargs
+        payload = i.edit_original_response.call_args.kwargs
         preview("rating.png", payload["view"], payload["embed"])
         await cmd("딱코계산").callback(i, current + 2, handle=handle)
         payload = i.edit_original_response.call_args.kwargs

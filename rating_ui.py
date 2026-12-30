@@ -402,14 +402,14 @@ def register(tree, index, autocomplete):
         user: discord.User | None = None,
         handle: str = "",
     ):
-        await ui.start(i)
+        await ui.start(i, public=True)
         try:
             if user is not None and handle:
                 raise ValueError(maishift.ONE_TARGET)
             catalogue = index()
             chart, s, level = choose(catalogue, song, difficulty, constant)
             try:
-                data = await asyncio.to_thread(maishift.compatible_player, i.user.id, user, handle)
+                data, private = await asyncio.to_thread(maishift.shareable_player, i.user.id, user, handle)
                 if data and catalogue is None:
                     raise ui.Problem("곡 데이터를 준비 중입니다.")
                 if data:
@@ -422,16 +422,18 @@ def register(tree, index, autocomplete):
             except ui.Problem:
                 if not user and not handle:
                     pages = await asyncio.to_thread(rating_pages, level, chart, s)
-                    await ui.result(i, embed=pages[0], view=Pager(pages, i.user.id))
+                    await i.edit_original_response(embed=pages[0], view=Pager(pages, i.user.id))
+                    i.extras["public_pending"] = False
                 raise
             pages = await asyncio.to_thread(rating_pages, level, chart, s, player)
-            await ui.result(
-                i, private=bool(data and not (user or handle)), embed=pages[0], view=Pager(pages, i.user.id)
-            )
+            view = Pager(pages, i.user.id)
+            if data and private:
+                return await ui.private_reply(i, None, embed=pages[0], view=view)
+            await i.edit_original_response(embed=pages[0], view=view)
         except ui.Problem as e:
             await ui.failure(i, e)
         except ValueError as e:
-            await i.edit_original_response(content=str(e))
+            await ui.private_reply(i, str(e))
 
     compute.autocomplete("song")(autocomplete)
 

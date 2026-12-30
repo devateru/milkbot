@@ -575,7 +575,7 @@ class Database(unittest.IsolatedAsyncioTestCase):
             self.assertIn("@example", reply["embed"].title)
             self.assertIn("☑", reply["embed"].fields[0].name)
             await commands[1].callback(i, song="Title", handle="example")
-            embed = i.followup.send.call_args.kwargs["embed"]
+            embed = i.edit_original_response.call_args.kwargs["embed"]
             self.assertIn("@example", embed.description)
             self.assertIn("B15 편입", embed.description)
             await commands[2].callback(i, 320, handle="example")
@@ -608,8 +608,8 @@ class Database(unittest.IsolatedAsyncioTestCase):
             cmd = bot.tree.get_command("레이팅계산")
             self.assertTrue(cmd.parameters[0].autocomplete)
             await cmd.callback(i, constant=14.8)
-            self.assertTrue(i.response.defer.call_args.kwargs["ephemeral"])
-            view = i.followup.send.call_args.kwargs["view"]
+            self.assertFalse(i.response.defer.call_args.kwargs["ephemeral"])
+            view = i.edit_original_response.call_args.kwargs["view"]
             await view.next.callback(i)
             self.assertEqual(view.page, 1)
             exact = bot.tree.get_command("딱코계산")
@@ -619,6 +619,10 @@ class Database(unittest.IsolatedAsyncioTestCase):
             db.save_cache("songs", dict(region="intl", version=26, songs=[REMOTE]))
             fixture = dict(version=26, rating=0, records=[], best=dict(new=[], old=[]))
             with patch("maishift.player", return_value=fixture) as get:
+                await cmd.callback(i, constant=14.8)
+                self.assertTrue(i.followup.send.call_args.kwargs["ephemeral"])
+                self.assertIn("embed", i.followup.send.call_args.kwargs)
+                get.reset_mock()
                 await exact.callback(i, 333)
                 get.assert_called_once()
                 self.assertTrue(i.followup.send.call_args.kwargs["ephemeral"])
@@ -631,6 +635,11 @@ class Database(unittest.IsolatedAsyncioTestCase):
             ):
                 i.followup.send.reset_mock()
                 i.delete_original_response.reset_mock()
+                await cmd.callback(i, constant=14.8)
+                i.response.defer.assert_called_with(thinking=True, ephemeral=False)
+                self.assertIn("@example", i.edit_original_response.call_args.kwargs["embed"].description)
+                i.followup.send.assert_not_called()
+                i.delete_original_response.assert_not_called()
                 await exact.callback(i, 333)
                 reply = i.edit_original_response.call_args.kwargs
                 i.response.defer.assert_called_with(thinking=True, ephemeral=False)

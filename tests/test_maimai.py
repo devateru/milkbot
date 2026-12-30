@@ -621,6 +621,15 @@ class Database(unittest.IsolatedAsyncioTestCase):
                 await exact.callback(i, 333)
                 get.assert_called_once()
                 self.assertIn("최종 333", i.edit_original_response.call_args.kwargs["embed"].fields[0].name)
+            with (
+                patch("maishift.load", return_value={"handle": "example"}),
+                patch("maishift.public_player", return_value=dict(fixture, handle="example")),
+                patch("maishift.player", side_effect=AssertionError),
+            ):
+                await exact.callback(i, 333)
+                reply = i.followup.send.call_args.kwargs
+                self.assertFalse(reply["ephemeral"])
+                self.assertIn("@example", reply["embed"].title)
             await bot.randsong.callback(i, True)
             self.assertIsInstance(i.response.send_modal.call_args.args[0], SongModal)
 

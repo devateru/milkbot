@@ -586,6 +586,21 @@ def compatible_player(uid, user=None, handle=""):
     return data
 
 
+def shareable_player(uid, user=None, handle="", *, auto=True):
+    """Publish only data obtained from public endpoints."""
+    lookup = compatible_player if auto else target_player
+    if user or handle:
+        return lookup(uid, user, handle), False
+    linked = (load(uid) or {}).get("handle")
+    if linked:
+        try:
+            return lookup(uid, None, linked), False
+        except ValueError as exc:
+            if str(exc) != NO_PUBLIC:
+                raise
+    return lookup(uid), True
+
+
 def current_index(index, data):
     # A repair can commit before the periodic in-memory reload.
     if index and getattr(index, "version", data["version"]) != data["version"]:

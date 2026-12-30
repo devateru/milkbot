@@ -117,18 +117,9 @@ async def distribute(i, index, *values, user=None, handle="", include_updated=Fa
         data = None
         private = False
         if auto or explicit or not all(values[:3]) or personal_defaults:
-            lookup = maishift.compatible_player if auto else maishift.target_player
-            if not explicit:
-                session = await asyncio.to_thread(maishift.load, i.user.id)
-                handle = (session or {}).get("handle") or ""
-            try:
-                data = await asyncio.to_thread(lookup, i.user.id, user, handle)
-            except ValueError as exc:
-                if explicit or not handle or str(exc) != maishift.NO_PUBLIC:
-                    raise
-                handle = ""
-                data = await asyncio.to_thread(lookup, i.user.id)
-            private = bool(data and not (user or handle))
+            data, private = await asyncio.to_thread(
+                maishift.shareable_player, i.user.id, user, handle, auto=auto
+            )
         if (auto or personal_defaults) and not data:
             raise ValueError(stats.MANUAL)
         if auto:

@@ -166,7 +166,7 @@ def combination(search, path):
     fresh = {}
     for move in path:
         c = move.chart
-        if c.id in player.records:
+        if c.id in player.best[c.era]:
             groups.append([move])
         else:
             fresh.setdefault((c.era, c.level, move.score, move.ap), []).append(move)
@@ -177,7 +177,7 @@ def combination(search, path):
     for group in groups:
         m = group[0]
         c = m.chart
-        record = player.records.get(c.id)
+        record = player.records.get(c.id) if c.id in player.best[c.era] else None
         ap = " AP" if m.ap else ""
         if record:
             goal = "AP" if m.ap and record["achievement"] >= m.score else pct(m.score) + ap
@@ -186,7 +186,9 @@ def combination(search, path):
                 f"{pct(record['achievement'])} → {goal}"
             )
         else:
-            label = f"신규 · {ERA[c.era]} {c.level / 10:.1f} {calc.rank(m.score)} {pct(m.score)}{ap} × {len(group)}"
+            label = f"{ERA[c.era]} {c.level / 10:.1f} {pct(m.score)}{ap}"
+            if len(group) > 1:
+                label += f" × {len(group)}"
         played.extend(group)
         updated = player.total(played)
         lines.append(f"{label} (+{updated - total})")
@@ -197,6 +199,9 @@ def combination(search, path):
 def combo_pages(search):
     p = search.player
     description = f"{p.current} → {search.target}   ·   필요 +{max(0, search.target - p.current)}"
+    if search.max_ap:
+        matches = sum(any(m.ap for m in path) for path in search.results)
+        description += f"\nAP 최대 {search.max_ap}개 · AP 사용 조합 {matches:,}개"
     warning = search.status.removeprefix("탐색 완료").removeprefix(" · ")
     if warning:
         description += "\n" + warning
@@ -214,6 +219,7 @@ def combo_pages(search):
         return embed
 
     page = new()
+    search.ap_pages = {}
     for n, path in enumerate(search.results, 1):
         title = f"조합 {n} · {len(path)}회 · 최종 {p.total(path)}"
         chunks = [""]
@@ -224,6 +230,8 @@ def combo_pages(search):
         for j, chunk in enumerate(chunks):
             if len(page.fields) >= 4 or len(page) + len(chunk) > 5000:
                 page = new()
+            if j == 0:
+                search.ap_pages.setdefault(sum(m.ap for m in path), len(pages) - 1)
             page.add_field(name=title + (" (계속)" if j else ""), value=chunk.strip(), inline=False)
     for i, page in enumerate(pages):
         page.set_footer(text=f"{i + 1} / {len(pages)} · {maishift.NOTICE}")
@@ -261,12 +269,15 @@ class Pager(ui.View):
 
 
 class Cancel(ui.View):
-    def __init__(self):
+    def __init__(self, uid):
         super().__init__(timeout=60)
+        self.uid = uid
         self.event = threading.Event()
 
     @discord.ui.button(label="탐색 취소", style=discord.ButtonStyle.danger)
     async def cancel(self, i, b):
+        if i.user.id != self.uid:
+            return await i.response.send_message("실행자만 취소할 수 있습니다.", ephemeral=True)
         self.event.set()
         await i.response.defer()
 
@@ -282,6 +293,17 @@ class ComboPager(Pager):
         self.plus.disabled = self.max_ap == 2
         self.count.label = f"AP 개수: {self.max_ap}개"
 
+        count = max(search.ap_pages, default=0)
+        if count:
+            self.ap_page = search.ap_pages[count]
+            self.jump.label = f"AP {count}개 조합 보기"
+        else:
+            self.remove_item(self.jump)
+
+    @discord.ui.button(label="AP 조합 보기", row=0)
+    async def jump(self, i, b):
+        await self.turn(i, self.ap_page - self.page)
+
     async def adjust(self, i, delta):
         limit = self.max_ap + delta
         if self.is_finished() or not 0 <= limit <= 2:
@@ -291,11 +313,12 @@ class ComboPager(Pager):
         self.adjusting = True
         try:
             ui.begin(i)
-            await i.response.defer()
             if await show_combos(i, self.player, self.target, limit, self.busy, update=True):
                 self.stop()
         finally:
             self.adjusting = False
+            if not self.is_finished():
+                await i.edit_original_response(content=None, embed=self.pages[self.page], view=self)
 
     @discord.ui.button(label="-", row=1)
     async def minus(self, i, b):
@@ -312,35 +335,33 @@ class ComboPager(Pager):
 
 async def show_combos(i, player, target, max_ap, busy, *, private=True, update=False):
     search = calc.Search(player, target, max_ap)
-    view = Cancel()
-    pending = "기록 조합 탐색 대기 중…"
+    view = Cancel(i.user.id)
+    edit = i.edit_original_response
+    pending = f"AP 최대 {max_ap}개 · 기록 조합 탐색 대기 중…"
     if update:
-        progress = await i.followup.send(pending, ephemeral=True, view=view, wait=True)
-        edit = progress.edit
+        await i.response.edit_message(content=pending, embed=None, view=view)
     else:
-        edit = i.edit_original_response
         await edit(content=pending, embed=None, view=view)
     try:
         async with busy:
             if view.event.is_set():
                 await edit(content="탐색을 취소했습니다.", view=None)
                 return False
-            await edit(content="B35 · B15 조합 탐색 중…", view=view)
+            await edit(content=f"AP 최대 {max_ap}개 · B35 · B15 조합 탐색 중…", view=view)
             task = asyncio.create_task(asyncio.to_thread(search.run, view.event))
             while not (await asyncio.wait([task], timeout=3))[0]:
                 await edit(content=f"탐색 중 · 후보 {search.visited:,}건 검사", view=view)
             await task
+            if update and view.event.is_set():
+                return False
             pages = await asyncio.to_thread(combo_pages, search)
     finally:
         view.event.set()
         view.stop()
     pager = ComboPager(pages, search, busy, i.user.id)
-    if update:
-        await i.edit_original_response(embed=pages[0], view=pager)
-        await progress.delete()
+    if update or private:
+        await edit(content=None, embed=pages[0], view=pager)
         return True
-    elif private:
-        await i.edit_original_response(content=None, embed=pages[0], view=pager)
     else:
         await ui.result(i, embed=pages[0], view=pager)
 
@@ -413,8 +434,8 @@ def register(tree, index, autocomplete):
     ):
         await ui.start(i)
         try:
-            data = await asyncio.to_thread(
-                maishift.compatible_player, i.user.id, user, handle
+            data, private = await asyncio.to_thread(
+                maishift.shareable_player, i.user.id, user, handle
             )
             if not data:
                 raise ValueError("/마이시프트 연동을 실행하거나 공개 핸들을 입력하세요.")
@@ -422,14 +443,14 @@ def register(tree, index, autocomplete):
                 raise ui.Problem("현재 레이팅 정보가 없습니다.")
             if data["rating"] >= target and not data.get("stale"):
                 label = f"@{data['handle']} · " if data.get("handle") else ""
-                return await ui.result(i, private=not (user or handle),
+                return await ui.result(i, private=private,
                     content=f"{label}이미 달성했습니다. 현재 {data['rating']} · 목표 {target}\n{maishift.NOTICE}"
                 )
             if index() is None:
                 raise ui.Problem("곡 데이터를 준비 중입니다.")
             current = await asyncio.to_thread(maishift.current_index, index(), data)
             player = await asyncio.to_thread(build_player, current, data)
-            await show_combos(i, player, target, 0, busy, private=not (user or handle))
+            await show_combos(i, player, target, 0, busy, private=private)
         except ui.Problem as e:
             await ui.failure(i,e)
         except ValueError as e:

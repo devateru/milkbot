@@ -128,6 +128,27 @@ class Rating(unittest.TestCase):
         with self.assertRaises(ValueError):
             calc.Player(wrong, p.charts, 26)
 
+    def test_outside_best_records_merge_with_unplayed(self):
+        charts = {k: calc.Chart(k, "old", 139, str(k), "DX") for k in range(35)}
+        records = [
+            dict(chartId=k, internalLevel=139, rating=312, achievement=calc.CAP, combo="PLAYED")
+            for k in charts
+        ]
+        for k, title in enumerate(("7 Wonders", "Latent Kingdom", "Unplayed"), 35):
+            charts[k] = calc.Chart(k, "old", 149, title, "DX")
+            if k < 37:
+                score = 957623 if k == 35 else 954343
+                records.append(dict(chartId=k, internalLevel=149, rating=calc.rating(149, score),
+                                    achievement=score, combo="PLAYED"))
+        data = dict(version=26, rating=312*35, records=records, best=dict(old=list(range(35)), new=[]))
+        p = calc.Player(data, charts, 26)
+        search = calc.Search(p, p.current + 6).run(threading.Event())
+        self.assertEqual(search.status, "탐색 완료")
+        self.assertEqual([ui.combination(search, path) for path in search.results if len(path) == 1],
+                         [["구곡 14.9 99.9999% (+6)"]])
+        self.assertTrue(all(p.total(path) == search.target for path in search.results))
+        self.assertNotIn("일부", ui.combo_pages(search)[0].description)
+
     def test_search_vs_exhaustive(self):
         charts = [
             calc.Chart(1, "new", 10, "A", "DX"),
@@ -267,8 +288,15 @@ class APButtons(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(view.count.disabled)
                 self.assertEqual((view.minus.disabled, view.plus.disabled), (limit == 0, limit == 2))
                 self.assertEqual(" AP " in view.pages[0].fields[0].value, limit > 0)
+                if limit:
+                    self.assertIn(f"AP 최대 {limit}개", view.pages[0].description)
+                    await view.jump.callback(i)
+                    self.assertTrue(any("AP" in field.value for field in view.pages[view.page].fields))
+                    await view.turn(i, -view.page)
                 await view.next.callback(i)
                 self.assertEqual(view.page, 1)
                 if delta:
                     await (view.plus if delta > 0 else view.minus).callback(i)
+                    self.assertIn(f"AP 최대 {limit + delta}개", i.response.edit_message.call_args.kwargs["content"])
+                    i.followup.send.assert_not_called()
             get.assert_not_called()

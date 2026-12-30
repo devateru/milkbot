@@ -164,7 +164,7 @@ class Player:
                 or sorted((self.base[k] for k in ids), reverse=True) != [v for v, k in rows]
             ):
                 raise Problem(f"B{n} 기록이 누락되었거나 상수·신구곡 분류가 일치하지 않습니다.")
-            self.top[group] = rows
+            self.top[group] = sorted(((self.base[k], k) for k in ids), reverse=True)
         if self.total(()) != self.current:
             raise Problem(
                 "현재 전체 레이팅이 계산 결과와 다릅니다. 마이시프트 기록을 다시 동기화하세요."
@@ -225,7 +225,8 @@ class Search:
                 maxima.append(peak)
                 if peak + (self.max_ap > 0 and not ap and p.version >= 25) <= max(cutoff, p.base.get(k, 0)):
                     continue
-                key = (e, c.level, c.ceiling, k if old else None)
+                # Outside B35/B15 every qualifying move replaces the same cutoff.
+                key = (e, c.level, c.ceiling, k if k in p.best[e] else None)
                 groups.setdefault(key, []).append(c)
             upper += sum(sorted(maxima, reverse=True)[:n])
         if upper + self.max_ap < self.target:
@@ -285,6 +286,10 @@ class Search:
                 if aps == left:
                     idx0 = max(idx0, regular_count)
                 indices = range(idx0, len(options) if aps else regular_count)
+                if self.results and over is None:
+                    # Each remaining essential play contributes at least one point.
+                    cap = floor + self.target - current - (left - 1)
+                    indices = range(idx0, min(indices.stop, bisect_left(values, cap + 1)))
                 for idx in indices if left == 1 else reversed(indices):
                     score, v, ap = options[idx]
                     self.visited += 1

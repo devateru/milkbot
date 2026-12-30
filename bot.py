@@ -87,13 +87,30 @@ async def on_message(message: discord.Message):
         or message.author.bot
         or message.guild is not None
         or not isinstance(message.channel, discord.DMChannel)
-        or message.content.strip() != "m!곡갱신"
     ):
+        return
+    parts = message.content.split(maxsplit=1)
+    if not parts or (parts != ["m!곡갱신"] and parts[0] != "m!곡별명"):
         return
     # discord.py can synthesize a DMChannel for a guild-less message without recipients.
     dm = await message.author.create_dm()
     if dm.id != message.channel.id:
         return
+    if parts[0] == "m!곡별명":
+        if len(parts) == 1:
+            return await dm.send("사용법: m!곡별명 곡제목")
+        index = _song_lookup
+        if not index:
+            return await dm.send("곡 데이터를 준비 중입니다.")
+        try:
+            selection = index.resolve_selection(parts[1], song_only=True)
+        except ValueError as exc:
+            return await dm.send(str(exc))
+        song, _ = index.selections[selection]
+        rows = await asyncio.to_thread(alias_rows, song["songId"])
+        if not rows:
+            return await dm.send("이 곡에 등록된 별명이 없습니다.")
+        return await dm.send(**alias_page(rows, 0), allowed_mentions=discord.AllowedMentions.none())
     progress = await dm.send("곡 DB를 갱신하고 있습니다…")
     started = time.monotonic()
     try:
@@ -532,7 +549,10 @@ class AliasModal(ui.Modal):
             return await i.followup.send(str(e), ephemeral=True)
         await i.followup.send("별명을 저장했습니다.", ephemeral=True)
         if self.alias_id:
-            if i.message and i.message.embeds:
+            if i.message and i.message.embeds and any(
+                getattr(item, "custom_id", None) == f"alias:edit:{self.alias_id}"
+                for row in i.message.components for item in row.children
+            ):
                 embed = i.message.embeds[0]
                 embed.set_field_at(
                     1, name="등록 별명", value=discord.utils.escape_markdown(name), inline=False
@@ -550,15 +570,59 @@ class AliasModal(ui.Modal):
             await ui.failure(i, exc, message="별명은 저장했지만 관리자 DM을 전송하지 못했습니다.")
 
 
+def alias_rows(song=None, *, key=None):
+    with db.connect() as conn:
+        return conn.execute(
+            """SELECT a.id, json_extract(s.data, '$.title'), a.name, a.author, a.created
+               FROM aliases a JOIN songs s ON s.id=a.song
+               WHERE a.song=COALESCE(?, (SELECT song FROM aliases WHERE id=?))
+               ORDER BY a.id""",
+            (song, key),
+        ).fetchall()
+
+
+def alias_page(rows, position):
+    key, title, name, author, stamp = rows[position]
+    embed = alias_embed(title, name, author, stamp)
+    embed.title = "곡 별명 관리"
+    embed.set_footer(text=f"{position + 1} / {len(rows)}")
+    view = AliasAdmin(key, browse=True)
+    view.prev.disabled = position == 0
+    view.next.disabled = position == len(rows) - 1
+    return dict(embed=embed, view=view)
+
+
 class AliasAdmin(ui.View):
-    def __init__(self, key):
+    def __init__(self, key, *, browse=False):
         super().__init__(timeout=None)
         self.key = key
+        self.browse = browse
+        if browse:
+            self.prev.custom_id = f"alias:prev:{key}"
+            self.next.custom_id = f"alias:next:{key}"
+        else:
+            self.remove_item(self.prev)
+            self.remove_item(self.next)
         self.edit.custom_id = f"alias:edit:{key}"
         self.remove.custom_id = f"alias:remove:{key}"
 
     async def interaction_check(self, i):
         return i.user.id == BOT_DEVELOPER_ID and i.guild is None
+
+    async def move(self, i, delta):
+        rows = await asyncio.to_thread(alias_rows, key=self.key)
+        if not rows:
+            return await i.response.edit_message(content="이미 제거된 별명입니다.", view=None)
+        current = next(j for j, row in enumerate(rows) if row[0] == self.key)
+        await i.response.edit_message(**alias_page(rows, max(0, min(current + delta, len(rows) - 1))))
+
+    @discord.ui.button(label="이전 별명", custom_id="alias:prev")
+    async def prev(self, i, b):
+        await self.move(i, -1)
+
+    @discord.ui.button(label="다음 별명", custom_id="alias:next")
+    async def next(self, i, b):
+        await self.move(i, 1)
 
     @discord.ui.button(label="별칭 수정", custom_id="alias:edit", style=discord.ButtonStyle.primary)
     async def edit(self, i, b):
@@ -568,8 +632,13 @@ class AliasAdmin(ui.View):
     async def remove(self, i, b):
         await i.response.defer()
         try:
+            rows = await asyncio.to_thread(alias_rows, key=self.key) if self.browse else []
             await asyncio.to_thread(db.alias_change, None, None, i.user.id, self.key)
             await refresh_song_lookup()
+            if len(rows) > 1:
+                pos = next(j for j, row in enumerate(rows) if row[0] == self.key)
+                rows.pop(pos)
+                return await i.edit_original_response(**alias_page(rows, min(pos, len(rows) - 1)))
             await i.edit_original_response(content="제거된 별명입니다.", view=None)
         except ValueError as e:
             await i.followup.send(str(e), ephemeral=True)
@@ -835,7 +904,7 @@ async def on_ready():
         if not _synced:
             with db.connect() as conn:
                 for (key,) in conn.execute("SELECT id FROM aliases"):
-                    client.add_view(AliasAdmin(key))
+                    client.add_view(AliasAdmin(key, browse=True))
             if maishift.configured() and _listener is None:
                 try:
                     _listener = await maishift.listen()

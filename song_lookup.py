@@ -124,7 +124,7 @@ class SongLookup:
         return [{'name': entry['name'], 'value': entry['value']}
                 for *_, entry in ranked[:max(0, min(limit, 25))]]
 
-    def resolve_selection(self, value):
+    def resolve_selection(self, value, *, song_only=False):
         """Resolve a typed title to the same key supplied by autocomplete."""
         value = value.strip()
         if value in self.selections:
@@ -139,6 +139,8 @@ class SongLookup:
         if not matches:
             term = normalize(name)
             matches = {entry['value'] for entry in entries if term in entry['terms']}
+        if song_only and len({self.selections[key][0]["songId"] for key in matches}) == 1:
+            return min(matches)
         if len(matches) == 1:
             return matches.pop()
         if not matches:

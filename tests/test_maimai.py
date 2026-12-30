@@ -677,6 +677,44 @@ class Database(unittest.IsolatedAsyncioTestCase):
             links = {b.label: b.url for b in view.children if b.url}
             self.assertEqual(links, {"채보영상": sheet["external"]})
 
+    async def test_alias_dm_shared_song_and_restart(self):
+        import bot
+
+        song = dict(SONG, title="Test Title", sheets=[SHEET, dict(SHEET, type="std")])
+        with patch("maimai_db.get_data", return_value=([song], 0)):
+            db.refresh()
+        db.alias_change("a", "첫별명", 11)
+        second, _, _ = db.alias_change("a", "둘째별명", 12)
+        index = db.index()
+        self.assertEqual(len(index.autocomplete("첫별명")), 2)
+        channel = Mock(spec=bot.discord.DMChannel, send=AsyncMock())
+        msg = Mock(channel=channel, guild=None, content="m!곡별명 Test Title")
+        msg.author.bot = False
+        msg.author.create_dm = AsyncMock(return_value=channel)
+        msg.author.id = bot.BOT_DEVELOPER_ID + 1
+        await bot.on_message(msg)
+        channel.send.assert_not_called()
+        msg.author.id = bot.BOT_DEVELOPER_ID
+        with patch.object(bot, "_song_lookup", index):
+            await bot.on_message(msg)
+            page = channel.send.call_args.kwargs
+            self.assertEqual(page["embed"].fields[1].value, "첫별명")
+            self.assertTrue(page["view"].prev.disabled)
+            i = Mock(guild=None, response=AsyncMock(), edit_original_response=AsyncMock())
+            i.user.id = bot.BOT_DEVELOPER_ID
+            await page["view"].next.callback(i)
+            page = i.response.edit_message.call_args.kwargs
+            self.assertEqual(page["embed"].fields[1].value, "둘째별명")
+            restarted = bot.AliasAdmin(second, browse=True)
+            self.assertTrue(restarted.is_persistent())
+            self.assertEqual(restarted.remove.custom_id, page["view"].remove.custom_id)
+            await restarted.remove.callback(i)
+            self.assertEqual(i.edit_original_response.call_args.kwargs["embed"].footer.text, "1 / 1")
+            self.assertFalse(bot._song_lookup.autocomplete("둘째별명"))
+            msg.content = "m!곡별명 [ST] 첫별명"
+            await bot.on_message(msg)
+            self.assertEqual(channel.send.call_args.kwargs["embed"].fields[1].value, "첫별명")
+
     async def test_admin_refresh(self):
         with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
             import bot

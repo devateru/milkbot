@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import threading
+import time
+from math import ceil
 
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -74,27 +76,36 @@ def png(image):
     return buf.getvalue()
 
 
-@lru_cache(192)
+_downloads = threading.BoundedSemaphore(3)
+_cover_locks = [threading.Lock() for _ in range(32)]
+
+
+def cover_url(name):
+    if isinstance(name, str) and re.fullmatch("[a-f0-9]{64}[.]png", name):
+        return COVER + name
+
+
 def cover(name):
-    if name not in os.getenv("MAIMAI_ALLOWED_COVERS", "").split(",") or not re.fullmatch(
-        "[a-f0-9]{64}[.]png", name
-    ):
+    if not cover_url(name) or name not in os.getenv("MAIMAI_ALLOWED_COVERS", "").split(","):
         return None
+    with _cover_locks[hash(name) % len(_cover_locks)]:
+        return _download(name, int(time.monotonic() // 1800))
+
+
+@lru_cache(128)
+def _download(name, bucket):
     try:
-        with requests.get(COVER + name, timeout=(3, 5), stream=True) as r:
-            r.raise_for_status()
+        with _downloads, requests.get(cover_url(name), timeout=(3, 5), stream=True, allow_redirects=False) as r:
+            if r.status_code != 200:
+                return None
             data = r.raw.read(4_000_001, decode_content=True)
         if len(data) <= 4_000_000:
             with Image.open(BytesIO(data)) as image:
                 if image.width * image.height <= 4_000_000:
-                    return ImageOps.fit(image.convert("RGB"), (164, 164))
-    except (
-        OSError,
-        ValueError,
-        Image.DecompressionBombError,
-        requests.packages.urllib3.exceptions.HTTPError,
-    ):
-        pass
+                    return ImageOps.fit(image.convert("RGB"), (164, 164), method=Image.Resampling.LANCZOS)
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError,
+            requests.RequestException, requests.packages.urllib3.exceptions.HTTPError):
+        return None
 
 
 def jacket(image, art, x, y, n):
@@ -109,15 +120,18 @@ def jacket(image, art, x, y, n):
 
 
 def note_image(song, sheet):
+    # The base and bonus scores always come from Arcade-Songs note counts.
+    # Keep the international value and credit if the sources differ.
+    mapped = bool(sheet.get("chartId")) and sheet.get("arcadeLevel") != sheet["internalLevelValue"]
     with render_lock:
         return _note(
             song["title"],
             song["artist"],
-            song["imageName"],
+            song.get("imageName"),
             chart_label(sheet),
             round(sheet["internalLevelValue"] * 10) if sheet["type"] != "utage" else None,
             sheet["difficulty"],
-            bool(sheet.get("chartId")),
+            mapped, int(time.monotonic() // 1800),
             json.dumps(sheet.get("noteCounts"), sort_keys=True),
         )
 
@@ -140,7 +154,7 @@ def loss_cell(draw, left, right, y, loss, tap):
 
 
 @lru_cache(24)
-def _note(title, artist, filename, label, level, diff, mapped, raw):
+def _note(title, artist, filename, label, level, diff, mapped, bucket, raw):
     scores = calculate_note_scores(json.loads(raw))
     tap = scores["per_note"]["tap"]
     accent = COLORS.get(diff, ACCENT)
@@ -165,6 +179,7 @@ def _note(title, artist, filename, label, level, diff, mapped, raw):
     bounds_table = (30, 303, edge, 866)
     d.rectangle(bounds_table, PANEL)
     center(120, 343, "오차", 25, MUTED)
+    center(120, 387, "1F ≈ 16.7ms", 19, MUTED)
     for i, f in enumerate(FRAMES):
         center(EDGES[i], 328, f"{f}F", 24, ACCENT)
         d.line((EDGES[i], 347, EDGES[i], 358), ACCENT, 3)
@@ -232,10 +247,28 @@ def _note(title, artist, filename, label, level, diff, mapped, raw):
     return png(image)
 
 
-def list_page(result, offset, limit=8 * 1024 * 1024, *, top15=False):
+def row_limit(header):
+    # Allow 64 MiB for a single Pillow RGB canvas (4 bytes/pixel), less under pressure.
+    budget = 64 << 20
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                budget = min(budget, int(line.split()[1]) * 1024 // 5)
+                break
+    except OSError:
+        pass
+    rows = (min(16384, budget // (1640 * 4)) - 230 - 38 * len(header.splitlines())) // 126
+    if rows < 1:
+        raise ValueError("이미지를 생성할 메모리가 부족합니다.")
+    return rows
+
+
+def list_page(result, offset, limit=8 * 1024 * 1024, *, top15=False, size=None):
+
     with render_lock:
         end = min(15, len(result.rows)) if top15 else len(result.rows)
-        n = min(18, end - offset)
+        size = min(size or end, row_limit(result.header))
+        n = min(size, end - offset)
         mean = result.average
         left, right = 768, 1432
         lines = result.header.splitlines()
@@ -247,8 +280,10 @@ def list_page(result, offset, limit=8 * 1024 * 1024, *, top15=False):
             image = canvas(1640, h)
             d = ImageDraw.Draw(image, "RGBA")
             text(d, 40, 56, "달성률 분포 · 상위 15개" if top15 else "달성률 분포", 44, WHITE, bold=True)
+            if end > size:
+                text(d, 932, 54, f"{offset // size + 1} / {ceil(end/size)}", 28, MUTED, 225, "center")
             if result.handle:
-                text(d, 1596, 54, "@" + result.handle, 31, ACCENT, 750, "right", True)
+                text(d, 1596, 54, "@" + result.handle, 31, ACCENT, 530, "right", True)
             for i, line in enumerate(lines):
                 text(d, 42, 119 + i * 38, line, 29, MUTED, 1550)
             text(d, 44, top - 31, "채보 정보", 23, ACCENT, bold=True)
@@ -267,7 +302,7 @@ def list_page(result, offset, limit=8 * 1024 * 1024, *, top15=False):
             )
             text(d, right, top - 31, "100%", 21, MUTED, 80, "right")
             text(d, 1599, top - 31, "졸업률", 23, ACCENT, 142, "right", True)
-            arts = pool.map(cover, [row[0]["imageName"] for row in rows])
+            arts = pool.map(cover, [row[0].get("imageName") for row in rows])
             for i, ((song, s, value, checked, sample, _), art) in enumerate(zip(rows, arts)):
                 y = top + 126 * i
                 color = COLORS.get(s["difficulty"], ACCENT)
@@ -307,5 +342,7 @@ def list_page(result, offset, limit=8 * 1024 * 1024, *, top15=False):
             raw = png(image)
             if len(raw) <= limit:
                 return raw, n
+            del image, d, raw
             n //= 2
+            size = n
         raise ValueError("이미지를 전송할 수 있는 파일 크기를 초과했습니다.")

@@ -87,6 +87,7 @@ class SongLookup:
         for song in songs:
             title = song['title']
             terms = by_title.get(title_key(title), set())
+            song['file_aliases'] = sorted(t for t in terms if t != title)
             search_terms = {normalize(t) for t in [title, *terms, *song.get('aliases', []), *(s.get('ko','') for s in song['sheets'] if s.get('ko'))]}
             search_terms.update(normalize(initials(t)) for t in list(search_terms))
             types = {s['type'] for s in song['sheets'] if self.available(s)
@@ -157,6 +158,8 @@ class SongLookup:
             self.alias_stamp = stamp
             updated = SongLookup(self.songs, read_aliases(self.alias_path), self.region)
             self.entries = updated.entries
+            self.songs = updated.songs
+            self.selections = updated.selections
         except (OSError, ValueError):
             logging.getLogger(__name__).exception('유사어 JSON을 읽지 못해 기존 검색 목록을 유지합니다.')
 

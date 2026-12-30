@@ -255,7 +255,7 @@ class APButtons(unittest.IsolatedAsyncioTestCase):
     async def test_change_without_refetch(self):
         p = example_player()
         target = p.current + 15
-        i = Mock(response=AsyncMock(), edit_original_response=AsyncMock())
+        i = Mock(response=AsyncMock(), edit_original_response=AsyncMock(), followup=AsyncMock())
         with patch("maishift.player") as get:
             await ui.show_combos(i, p, target, 0, asyncio.Lock())
             for limit, delta in [(0, 1), (1, 1), (2, -1), (1, -1), (0, 0)]:

@@ -37,7 +37,7 @@ class SongCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('get_analysis', self.namespace)
 
     async def test_search_sends_embed_without_reroll_and_explains_fallback(self):
-        interaction = Mock()
+        interaction = Mock(edit_original_response=AsyncMock(), delete_original_response=AsyncMock())
         interaction.response.send_message = AsyncMock()
         option = self.index.autocomplete('magical')[0]
         await self.command.callback(interaction, option['value'], 'remaster')
@@ -47,25 +47,25 @@ class SongCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Magical Flavor', embed.title)
         self.assertEqual(embed.fields[0].name, 'MASTER 13.2')
         self.assertTrue(embed.fields[0].value)
-        self.assertIn('Re:MASTER', embed.footer.text)
-        self.assertIn('[DX] 13.2', embed.footer.text)
+        self.assertIn('Re:MASTER', embed.description)
+        self.assertIn('[DX] 13.2', embed.fields[0].value)
 
     async def test_note_button_displays_selected_sheet_and_missing_data_message(self):
         chart = {'title': 'Song', 'artist': 'Artist', 'imageName': 'cover.png'}
         sheet = {'type': 'dx', 'difficulty': 'master', 'internalLevelValue': 13.2,
                  'noteCounts': {'tap': 995, 'hold': 0, 'slide': 0, 'touch': 0, 'break': 1}}
         view = self.namespace['SongResultView'](user_id=1, current_chart=chart, current_p1_sheet=sheet)
-        interaction = Mock()
+        interaction = Mock(edit_original_response=AsyncMock(), delete_original_response=AsyncMock())
         interaction.response.defer = AsyncMock()
         interaction.followup.send = AsyncMock()
         await view.note_scores.callback(interaction)
         payload = interaction.followup.send.call_args.kwargs
-        self.assertTrue(payload['ephemeral'])
+        self.assertFalse(payload['ephemeral'])
         self.assertTrue(payload['files'][0].fp.read().startswith(b'\x89PNG'))
         sheet.pop('noteCounts')
         await view.note_scores.callback(interaction)
         payload = interaction.followup.send.call_args.kwargs
-        self.assertEqual(payload['files'], [])
+        self.assertTrue(payload['ephemeral'])
         self.assertIn('노트 수 데이터', payload['content'])
 
     async def test_reroll_updates_note_button_and_two_player_charts(self):
@@ -78,7 +78,7 @@ class SongCommandTests(unittest.IsolatedAsyncioTestCase):
                     current_chart=first, current_p1_sheet=sheet, current_p2_sheet=None)
         self.assertIn('노트 배점', [b.label for b in view.children])
         self.assertEqual([b.label for b in view.children], ['다시 뽑기', '노트 배점'])
-        interaction = Mock()
+        interaction = Mock(edit_original_response=AsyncMock(), delete_original_response=AsyncMock())
         interaction.response.edit_message = AsyncMock()
         interaction.response.send_message = AsyncMock()
         with patch.dict(self.namespace['make_song_embed'].__globals__,
@@ -101,12 +101,12 @@ class SongCommandTests(unittest.IsolatedAsyncioTestCase):
         embed = self.namespace['make_song_embed'](chart, selected, None)
         self.assertEqual(embed.description, 'A')
         self.assertEqual(embed.fields[0].name, 'MASTER 14.6')
-        self.assertEqual(embed.fields[0].value, '\u200b')
-        self.assertEqual(embed.footer.text, '[DX] 5.0 / 14.6\n[ST] 14.3')
-        self.assertEqual(embed.thumbnail.url, self.namespace['COVER_BASE_URL'] + 'cover.png')
+        self.assertIsNone(embed.footer.text)
+        self.assertEqual(embed.fields[0].value, '[DX] 5.0 / 14.6\n[ST] 14.3')
+        self.assertIsNone(embed.thumbnail.url)
 
     async def test_unique_manual_text_is_resolved(self):
-        interaction = Mock()
+        interaction = Mock(edit_original_response=AsyncMock(), delete_original_response=AsyncMock())
         interaction.response.send_message = AsyncMock()
         await self.command.callback(interaction, 'Magical Flavor')
         payload = interaction.response.send_message.call_args.kwargs

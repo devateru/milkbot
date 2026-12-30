@@ -25,6 +25,7 @@ from song_search import search_chart, choose_chart
 import maimai_db as db
 import maimai_image as art
 import maishift
+import interactions as ui
 import maimai_ui
 import rating_ui
 from song_presentation import format_song_constants
@@ -86,7 +87,7 @@ async def on_message(message: discord.Message):
         or message.author.bot
         or message.guild is not None
         or not isinstance(message.channel, discord.DMChannel)
-        or message.content.strip() != "m!곡db갱신"
+        or message.content.strip() != "m!곡갱신"
     ):
         return
     # discord.py can synthesize a DMChannel for a guild-less message without recipients.
@@ -162,7 +163,7 @@ async def keep_song_lookup_updated():
         await asyncio.sleep(60)
 
 
-COVER_BASE_URL = art.COVER
+
 SONG_PAGE_BASE_URL = (
     "https://arcade-songs.zetaraku.dev/"
     "maimai/song/?id="
@@ -378,10 +379,7 @@ def make_song_embed(
 
     if p1_sheet.get("chartId"):
         song_link = f"{maishift.BASE}/songs/{p1_sheet['chartId']}"
-    if p1_sheet.get('ko'):
-        song_artist += " · " + p1_sheet['ko']
-
-    song_cover = p1_sheet.get("jacketUrl") or COVER_BASE_URL + chart["imageName"]
+    song_cover = art.cover_url(chart.get("imageName"))
 
     # -----------------------------------------------------
     # 임베드 색
@@ -434,8 +432,8 @@ def make_song_embed(
     # Embed
     # -----------------------------------------------------
 
-    if len(display_title)+len(song_type)>255:
-        display_title=display_title[:254-len(song_type)]+'…'
+    if len(display_title) + len(song_type) > 255:
+        display_title = display_title[:254 - len(song_type)] + "…"
     embed = discord.Embed(
         title=f"{display_title} {song_type}",
         description=song_artist,
@@ -443,21 +441,18 @@ def make_song_embed(
         color=embed_color,
     )
 
-    embed.set_thumbnail(
-        url=song_cover
-    )
-
-    embed.add_field(
-        name=chart_1p,
-        value=chart_2p,
-        inline=False,
-    )
-
-    constants = format_song_constants(chart, p1_sheet['type'])
-    if p1_sheet.get("chartId"):
-        constants += "\n" + maishift.NOTICE
-    if constants:
-        embed.set_footer(text=constants)
+    if song_cover:
+        embed.set_thumbnail(url=song_cover)
+    constants = format_song_constants(chart, p1_sheet["type"])
+    value = "\n".join(line for line in (chart_2p.strip("\u200b"), constants) if line)
+    embed.add_field(name=chart_1p[:256], value=value[:1024] or "\u200b", inline=False)
+    aliases = [p1_sheet.get("ko"), *chart.get("aliases", []), *chart.get("file_aliases", [])]
+    names = {}
+    for name in aliases:
+        if name and name.strip():
+            names.setdefault(db.normalize(name), name.strip())
+    if names:
+        embed.set_footer(text=" · ".join(names.values())[:2048])
     return embed
 
 
@@ -512,7 +507,7 @@ def alias_embed(title, name, author, stamp):
     return embed
 
 
-class AliasModal(discord.ui.Modal):
+class AliasModal(ui.Modal):
     def __init__(self, song=None, alias_id=None):
         super().__init__(title="별명 수정" if alias_id else "별명 추가", timeout=300)
         self.song = song
@@ -551,11 +546,11 @@ class AliasModal(discord.ui.Modal):
                 view=AliasAdmin(key),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        except discord.HTTPException:
-            logging.warning("별명 관리자 DM 전송 실패 (%s)", key)
+        except discord.HTTPException as exc:
+            await ui.failure(i, exc, message="별명은 저장했지만 관리자 DM을 전송하지 못했습니다.")
 
 
-class AliasAdmin(discord.ui.View):
+class AliasAdmin(ui.View):
     def __init__(self, key):
         super().__init__(timeout=None)
         self.key = key
@@ -580,7 +575,7 @@ class AliasAdmin(discord.ui.View):
             await i.followup.send(str(e), ephemeral=True)
 
 
-class SongResultView(discord.ui.View):
+class SongResultView(ui.View):
     def __init__(self, *, user_id, current_chart, current_p1_sheet, current_p2_sheet=None):
         super().__init__(timeout=300)
         self.user_id = user_id
@@ -600,7 +595,7 @@ class SongResultView(discord.ui.View):
             self.add_item(self.add_alias)
 
     async def interaction_check(self, i):
-        if i.user.id == self.user_id:
+        if i.user.id == self.user_id or (i.data or {}).get("custom_id") == self.note_scores.custom_id:
             return True
         await i.response.send_message("명령어를 실행한 사람만 사용할 수 있습니다.", ephemeral=True)
         return False
@@ -613,20 +608,15 @@ class SongResultView(discord.ui.View):
     async def note_scores(self, i, b):
         chart = self.current_chart
         sheets = [self.current_p1_sheet, self.current_p2_sheet]
-        await i.response.defer(ephemeral=True, thinking=True)
-        files, errors = [], []
+        await ui.start(i)
+        files = []
         for player, sheet in enumerate(sheets, 1):
             if sheet:
-                try:
-                    raw = await asyncio.to_thread(art.note_image, chart, sheet)
-                    files.append(discord.File(BytesIO(raw), filename=f"notes-{player}P.png"))
-                except ValueError as e:
-                    errors.append(f"{player}P · {e}")
-        if files:
-            errors.append("프레임 축은 TAP · BREAK TAP 기준입니다. 다른 노트는 판정별 감점만 참고하세요.")
-            if sheets[0].get('chartId'):
-                errors.append(maishift.NOTICE)
-        await i.followup.send(content="\n".join(errors) or None, files=files, ephemeral=True)
+                if not sheet.get("noteCounts"):
+                    return await i.followup.send(content="노트 수 데이터가 없습니다.", ephemeral=True)
+                raw = await asyncio.to_thread(art.note_image, chart, sheet)
+                files.append(discord.File(BytesIO(raw), filename=f"notes-{player}P.png"))
+        await ui.result(i, content="프레임 축은 TAP · BREAK TAP 기준입니다. 다른 노트는 판정별 감점만 참고하세요.", files=files)
 
 
 class RandomSongResultView(SongResultView):
@@ -655,7 +645,7 @@ async def randsong(interaction: discord.Interaction, options: bool = False):
         return await interaction.response.send_modal(
             SongModal(SongFilterView(interaction.user.id, draw_song))
         )
-    await interaction.response.defer(thinking=True)
+    await ui.start(interaction)
     await draw_song(interaction, dict(difficulty=["master", "remaster"], diff_min=1, diff_max=15))
 
 
@@ -671,7 +661,7 @@ async def draw_song(interaction, filters):
         current_p1_sheet=p1,
         current_p2_sheet=p2,
     )
-    await interaction.edit_original_response(content=None, embed=make_song_embed(chart, p1, p2), view=view)
+    await ui.result(interaction, embed=make_song_embed(chart, p1, p2), view=view)
 
 
 @tree.command(name="곡검색", description="곡명이나 대체어로 마이마이 곡을 검색합니다.")
@@ -705,13 +695,7 @@ async def find_song(interaction: discord.Interaction, song: str, difficulty: str
         return
     embed = make_song_embed(chart, sheet, None)
     if fallback:
-        embed.set_footer(
-            text="\n".join(
-                part
-                for part in [embed.footer.text, "선택한 채보에 Re:MASTER가 없어 MASTER를 표시합니다."]
-                if part
-            )
-        )
+        embed.description += "\n선택한 채보에 Re:MASTER가 없어 MASTER를 표시합니다."
     view = SongResultView(user_id=interaction.user.id, current_chart=chart, current_p1_sheet=sheet)
     await interaction.response.send_message(embed=embed, view=view)
 
@@ -736,16 +720,12 @@ async def autocomplete_song(
     private_channels=True,
 )
 async def gameplaza_live(interaction: discord.Interaction) -> None:
-    await interaction.response.defer(thinking=True)
+    await ui.start(interaction)
 
     try:
         statuses = await asyncio.to_thread(get_gameplaza_machine_statuses)
-    except YouTubeLiveError:
-        await interaction.followup.send(
-            "유튜브 라이브 상태를 확인하지 못했습니다. 잠시 후 다시 시도해주세요.\n"
-            f"{GAMEPLAZA_YOUTUBE_URL}"
-        )
-        return
+    except YouTubeLiveError as exc:
+        return await ui.failure(interaction, exc, message="유튜브 라이브 상태를 확인하지 못했습니다. 잠시 후 다시 시도해주세요.")
 
     checked_at = datetime.now(ZoneInfo("Asia/Seoul"))
     timestamp = checked_at.strftime("%Y-%m-%d %H:%M:%S")
@@ -757,7 +737,7 @@ async def gameplaza_live(interaction: discord.Interaction) -> None:
     file = discord.File(thumbnail_board, filename="gameplaza_live.jpg")
     embed = build_gameplaza_live_embed(statuses, checked_at)
 
-    await interaction.followup.send(embed=embed, file=file)
+    await ui.result(interaction, embed=embed, file=file)
 
 
 def _format_status(status: MachineStatus) -> str:
@@ -831,6 +811,13 @@ rating_ui.register(tree, lambda: _song_lookup, autocomplete_song)
 maimai_ui.register(tree, lambda: _song_lookup, lambda: _listener is not None)
 
 
+@tree.error
+async def command_error(i, error):
+    if isinstance(error, app_commands.CheckFailure):
+        return await i.response.send_message("명령어 실행 권한이 없습니다.", ephemeral=True)
+    await ui.failure(i, error)
+
+
 @client.event
 async def on_ready():
     global _synced, _song_lookup_task, _listener, _emoji_ids
@@ -854,7 +841,9 @@ async def on_ready():
                 _emoji_ids = set()
             await tree.sync()
             for guild in client.guilds:
-                await tree.sync(guild=guild)
+                for command in await tree.fetch_commands(guild=guild):
+                    if command.name in ("곡db갱신", "곡갱신") and command.type == discord.AppCommandType.chat_input:
+                        await command.delete()
             _synced = True
             await notify_developer_update()
             logging.info("Milkbot ready")

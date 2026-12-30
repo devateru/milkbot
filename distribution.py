@@ -7,6 +7,7 @@ from urllib.parse import urlencode
 from dataclasses import dataclass
 
 import maishift
+from interactions import Problem
 from mai_calculator import CAP, rating as chart_rating
 from statistics import fmean
 
@@ -25,7 +26,7 @@ SORTS = [*reversed(SCORES), *reversed(COMBOS)]
 ERAS = {"all": "전체", "new": "신곡", "old": "구곡"}
 APPROX = "마이시프트 데이터 기반으로 근사한 수치입니다."
 SINGLE = "조회 범위가 좁아 기존 레이팅 구간의 통계를 그대로 표시했습니다."
-MANUAL = "마이시프트 계정을 연동하거나 옵션을 활성화해 상수와 레이팅을 직접 입력하세요."
+MANUAL = "기본 프리셋을 사용하려면 마이시프트 계정 연동이 필요합니다. 조회 옵션을 직접 입력하거나 /마이시프트 연동을 실행해 주세요."
 
 
 def automatic(data, era):
@@ -39,7 +40,8 @@ def automatic(data, era):
     rating = min(records[i]["rating"] for i in ids)
     for level in range(10, 151):
         if chart_rating(level, CAP) >= rating:
-            return level, level + 5
+            base = level // 10 * 10
+            return base + 1, base + 6
     raise ValueError("해당 레이팅에 대응하는 상수가 없습니다. 직접 입력하세요.")
 
 
@@ -156,10 +158,18 @@ class Result:
         return fmean(values) if values else None
 
 
-def query(songs, data, options):
+def query(songs, data, options, *, preset=False, include_updated=False):
     ranges, low, high, sort = options
     parts, note = bands(low, high)
+    if data and data.get("stale"):
+        raise Problem("최신 개인 기록을 조회하지 못했습니다.")
+    if preset and not data:
+        raise ValueError(MANUAL)
     records = {r["chartId"]: r for r in data["records"]} if data else {}
+    if preset:
+        updated = set(data["best"]["new"]) | set(data["best"]["old"])
+        if not updated.issubset(records):
+            raise Problem("개인 기록과 베스트 목록이 일치하지 않습니다.")
     candidates = []
     for song in songs:
         for s in song["sheets"]:
@@ -167,10 +177,18 @@ def query(songs, data, options):
                 continue
             a, b = ranges[s["era"]]
             if a <= round(s["internalLevelValue"] * 10) <= b:
+                if preset:
+                    cid = s.get("chartId")
+                    if not cid or achieved(records.get(cid), "SSS+"):
+                        continue
+                    if not include_updated and cid in updated:
+                        continue
                 candidates.append((song, s))
     levels = {s["level"] for _, s in candidates if "chartId" in s}
+    if not candidates:
+        raise ValueError("조건에 맞는 채보가 없습니다.")
     if not levels:
-        raise ValueError(
+        raise Problem(
             "해당 조건에 매핑된 채보가 없습니다. 마이시프트 API 키와 곡 갱신 상태를 확인하세요."
         )
     tables = []
@@ -181,7 +199,7 @@ def query(songs, data, options):
             path = "stats/level-charts?" + urlencode(dict(level=level, rating=f"{a}-{b}"))
             payload = maishift.public(path, 15, ttl)
             if payload["band"] != {"from": a, "to": b}:
-                raise ValueError("응답 레이팅 구간이 일치하지 않습니다.")
+                raise Problem("응답 레이팅 구간이 일치하지 않습니다.")
             for row in payload["charts"]:
                 table[row["chartId"]] = counts(row, sort)
         tables.append(table)
@@ -204,11 +222,13 @@ def query(songs, data, options):
         if len(ranges) == 2 and ranges["new"] == ranges["old"]
         else " · ".join(ERAS[e] + " " + span(r) for e, r in ranges.items())
     )
-    header = f"{label} │ 레이팅 {low}~{high} │ ≥ {sort}"
+    header = f"{label} │ 레이팅 {low}~{high} 미만 │ ≥ {sort}"
     if note == SINGLE:
         header += f"\n적용 레이팅 {parts[0][0]}~{parts[0][1]}"
-    if data and data.get("stale"):
-        header += "\n개인 기록은 이전 캐시 기준입니다."
+    if preset:
+        header += "\n졸업 제외 · 갱신 " + ("포함" if include_updated else "제외")
+    else:
+        header += "\n졸업 포함 · 갱신 포함"
     source = "maishift 데이터"
     if note == APPROX:
         partial = [

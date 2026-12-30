@@ -305,7 +305,7 @@ class Database(unittest.IsolatedAsyncioTestCase):
             side_effect=[
                 dict(access_token="new", refresh_token="rotated", expires_in=7200),
                 dict(playerId="u1", profile=dict(rating=15700)),
-                dict(region="intl", syncedAt="stamp", records=[], best={}),
+                dict(region="intl", version=26, syncedAt="stamp", records=[], best={}),
             ],
         ) as get:
             self.assertEqual(api.player(2)["rating"], 15700)
@@ -488,10 +488,11 @@ class Database(unittest.IsolatedAsyncioTestCase):
             records=[dict(records["records"][0], chartId=k, rating=312 if k < 15 else 318)
                      for k in range(50)],
         )
-        i = Mock(response=AsyncMock(), followup=AsyncMock())
+        i = Mock(response=AsyncMock(), followup=AsyncMock(),edit_original_response=AsyncMock(), delete_original_response=AsyncMock())
         i.user.id = 7
         api.save(43, dict(id="owner", handle="example"))
-        song = dict(SONG, sheets=[dict(SHEET, chartId=1)])
+        db.save_cache("songs", dict(region="intl",version=26,songs=[REMOTE]))
+        song = dict(SONG, sheets=[dict(SHEET, chartId=51,era="old")])
         with (
             patch.object(bot, "_song_lookup", SongLookup([song], [])),
             patch("maishift.request", side_effect=[profile, records]),
@@ -503,8 +504,8 @@ class Database(unittest.IsolatedAsyncioTestCase):
             result = i.followup.send.call_args.kwargs["view"].result
             self.assertEqual(result.handle, "example")
             self.assertIn("15740~15990", result.header)
-            self.assertIn("13.9~14.4", result.header)
-            self.assertIn("14.2~14.7", result.header)
+            self.assertIn("13.1~13.6", result.header)
+            self.assertIn("14.1~14.6", result.header)
 
     async def test_public_callbacks(self):
         with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
@@ -515,7 +516,7 @@ class Database(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(group.get_command(name).parameters)
         commands = [tree.get_command(n) for n in ("달성률분포", "레이팅계산", "딱코계산")]
         commands.append(group.get_command("기록"))
-        i = Mock(response=AsyncMock(), followup=AsyncMock(), edit_original_response=AsyncMock())
+        i = Mock(response=AsyncMock(), followup=AsyncMock(), edit_original_response=AsyncMock(), delete_original_response=AsyncMock(), message=AsyncMock())
         i.user.id = 7
         song, _ = merged([SONG], [REMOTE])
         db.save_cache("songs", dict(region="intl", version=26, songs=[REMOTE]))
@@ -528,7 +529,7 @@ class Database(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([p.display_name for p in cmd.parameters[-2:]], ["유저", "핸들"])
             await commands[0].callback(i, user=Mock(id=1), handle="example")
             self.assertIn("하나만", i.response.send_message.call_args.args[0])
-            await commands[0].callback(i, handle=api.BASE + "/profile/example")
+            await commands[0].callback(i, options=True, handle=api.BASE + "/profile/example")
             modal = i.response.send_modal.call_args.args[0]
             components = modal.to_dict()["components"]
             for item, val in zip(components, ["14.8~14.8", "15500", "15750", ["SSS"], ["all"]]):
@@ -539,17 +540,17 @@ class Database(unittest.IsolatedAsyncioTestCase):
             ):
                 await modal.on_submit(i)
             reply = i.followup.send.call_args.kwargs
-            self.assertTrue(reply["ephemeral"])
+            self.assertFalse(reply["ephemeral"])
             self.assertEqual(reply["view"].uid, 7)
             self.assertEqual(reply["view"].result.handle, "example")
             self.assertIn("@example", reply["embed"].title)
             self.assertIn("☑", reply["embed"].fields[0].name)
             await commands[1].callback(i, song="Title", handle="example")
-            embed = i.edit_original_response.call_args.kwargs["embed"]
+            embed = i.followup.send.call_args.kwargs["embed"]
             self.assertIn("@example", embed.description)
             self.assertIn("B15 편입", embed.description)
             await commands[2].callback(i, 320, handle="example")
-            reply = i.edit_original_response.call_args.kwargs
+            reply = i.followup.send.call_args.kwargs
             self.assertIn("@example", reply["embed"].title)
             self.assertIn("(+1)", reply["embed"].fields[0].value)
             await reply["view"].plus.callback(i)
@@ -571,7 +572,7 @@ class Database(unittest.IsolatedAsyncioTestCase):
         index = SongLookup([SONG], [])
         self.assertEqual(rating_ui.choose(index, "Title", "", 13.1)[2], 141)
         with patch.object(bot, "_song_lookup", index):
-            i = Mock()
+            i = Mock(followup=AsyncMock(),delete_original_response=AsyncMock())
             i.user.id = 3
             i.response = AsyncMock()
             i.edit_original_response = AsyncMock()
@@ -579,7 +580,7 @@ class Database(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(cmd.parameters[0].autocomplete)
             await cmd.callback(i, constant=14.8)
             self.assertTrue(i.response.defer.call_args.kwargs["ephemeral"])
-            view = i.edit_original_response.call_args.kwargs["view"]
+            view = i.followup.send.call_args.kwargs["view"]
             await view.next.callback(i)
             self.assertEqual(view.page, 1)
             exact = bot.tree.get_command("딱코계산")
@@ -620,7 +621,7 @@ class Database(unittest.IsolatedAsyncioTestCase):
         channel = Mock(spec=bot.discord.DMChannel)
         progress = Mock(edit=AsyncMock())
         channel.send = AsyncMock(return_value=progress)
-        i = Mock(channel=channel, guild=None, content="m!곡db갱신")
+        i = Mock(channel=channel, guild=None, content="m!곡갱신")
         i.author.bot = False
         i.author.id = bot.BOT_DEVELOPER_ID + 1
         i.author.create_dm = AsyncMock(return_value=channel)
@@ -633,7 +634,8 @@ class Database(unittest.IsolatedAsyncioTestCase):
                 ("guild", Mock()),
                 ("channel", Mock(spec=bot.discord.GroupChannel)),
                 ("channel", Mock(spec=bot.discord.DMChannel, id=43)),
-                ("content", "m!곡db갱신 extra"),
+                ("content", "m!곡갱신 extra"),
+                ("content", "m!곡db갱신"),
                 ("content", "m!곡검색"),
             ):
                 with patch.object(i, key, value):
@@ -733,14 +735,15 @@ class Database(unittest.IsolatedAsyncioTestCase):
         index = SongLookup([SONG], [])
         i = Mock()
         i.user.id = 1
+        i.delete_original_response = AsyncMock()
         i.response.defer = AsyncMock()
         i.edit_original_response = AsyncMock()
         i.followup.send = AsyncMock()
         with patch.object(bot, "_song_lookup", index):
             await bot.randsong.callback(i)
-            self.assertIn("Title", i.edit_original_response.call_args.kwargs["embed"].title)
+            self.assertIn("Title", i.followup.send.call_args.kwargs["embed"].title)
             cmd = bot.tree.get_command("달성률분포")
-            self.assertTrue(cmd.parameters[0].default)
+            self.assertFalse(cmd.parameters[0].default)
             self.assertFalse(bot.randsong.parameters[0].default)
             await cmd.callback(i, False)
             self.assertIn("연동", i.followup.send.call_args.args[0])
@@ -760,12 +763,12 @@ class Statistics(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(
-            stats.filters(data), ({"new": (139, 144), "old": (142, 147)}, 15740, 15990, "SSS+")
+            stats.filters(data), ({"new": (131, 136), "old": (141, 146)}, 15740, 15990, "SSS+")
         )
         data["best"]["old"].pop()
         with self.assertRaises(ValueError):
             stats.filters(data)
-        self.assertEqual(stats.filters(data, era="new")[0], {"new": (139, 144)})
+        self.assertEqual(stats.filters(data, era="new")[0], {"new": (131, 136)})
         self.assertEqual(stats.filters(None, "13.9~14.2", "15740", "15990")[0]["old"], (139, 142))
         for bad in ("14.11~15.0", "15.0~13.0"):
             with self.assertRaises(ValueError):
@@ -818,7 +821,7 @@ class Statistics(unittest.IsolatedAsyncioTestCase):
         view = ui.Pages(result, 1)
         view.page = 1
         self.assertEqual([b.label for b in view.children][-2:], ["상위 15개 이미지", "전체 이미지"])
-        i = Mock(response=AsyncMock(), followup=AsyncMock(), filesize_limit=8000000)
+        i = Mock(response=AsyncMock(), followup=AsyncMock(), filesize_limit=8000000, edit_original_response=AsyncMock(), delete_original_response=AsyncMock())
         with patch.object(art, "text", wraps=art.text) as draw:
             await view.top.callback(i)
         strings = [call.args[3] for call in draw.call_args_list]
@@ -835,7 +838,7 @@ class Statistics(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(art.list_page(result, 14, top15=True)[1], 1)
         await view.full.callback(i)
         files = i.followup.send.call_args.kwargs["files"]
-        self.assertEqual([f.filename for f in files], ["list-1-18.png", "list-19-20.png"])
+        self.assertEqual([f.filename for f in files], ["list-1-20.png"])
 
     async def test_checked_rows_and_paging(self):
         charts = [dict(SONG, title=str(i), sheets=[dict(SHEET, chartId=i)]) for i in range(19)]
@@ -871,7 +874,7 @@ class Statistics(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view.page, 0)
         self.assertFalse(stats.achieved(None, "SSS+"))
         self.assertTrue(stats.achieved(dict(combo="ALL_PERFECT_PLUS"), "AP"))
-        self.assertEqual(art.list_page(result, 0)[1], 18)
+        self.assertEqual(art.list_page(result, 0)[1], 19)
         self.assertEqual(art.list_page(result, 18)[1], 1)
 
 

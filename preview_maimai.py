@@ -24,7 +24,7 @@ import mai_calculator as calc
 import rating_ui as ui
 from song_filter import SongFilterView, SongModal, FilterState
 
-OUT = Path("previews/public" if "--public" in sys.argv else "previews/v4")
+OUT = Path("previews/integrated" if "--integrated" in sys.argv else "previews/public" if "--public" in sys.argv else "previews/v4")
 BG = "#292b30"
 CARD = "#222429"
 FG = "#f4f5f8"
@@ -103,7 +103,7 @@ def preview(filename, view, embed=None, message="", song=None, *, sample=True):
         for line in data.get("description", "").splitlines():
             text(d, 66, y + 10, clean(line), 25, DIM, 655 if song else 820)
             y += 39
-        for k, field in enumerate(data["fields"]):
+        for k, field in enumerate(data.get("fields", [])):
             if inline:
                 x = 66 + 276 * (k % 3)
                 text(d, x, y + 21, clean(field["name"]), 24, FG, 260, bold=True)
@@ -134,10 +134,10 @@ def preview(filename, view, embed=None, message="", song=None, *, sample=True):
         for line in footer:
             text(d, 66, y + 8, clean(line), 21, DIM, 815, bold=True)
             y += 36
-        y += 24
+        y = max(y + 24, 302 if song else 0)
     if message:
         for line in message.splitlines():
-            text(d, 36, y + 15, clean(line), 27, FG)
+            text(d, 36, y + 15, clean(line), 25, FG, 878)
             y += 44
         y += 8
     if isinstance(view, discord.ui.Modal):
@@ -252,7 +252,7 @@ async def public_previews(index):
             for k in charts
         ],
     )
-    i = Mock(response=AsyncMock(), followup=AsyncMock(), edit_original_response=AsyncMock())
+    i = Mock(response=AsyncMock(), followup=AsyncMock(), edit_original_response=AsyncMock(), delete_original_response=AsyncMock(), message=AsyncMock())
     i.user.id = 1
     with (
         patch.object(bot, "_song_lookup", SongLookup(songs, [])),
@@ -266,7 +266,7 @@ async def public_previews(index):
         handle = maishift.BASE + "/profile/milk_test"
         await cmd("마이시프트").get_command("기록").callback(i, handle=handle)
         preview("records.png", None, i.followup.send.call_args.kwargs["embed"])
-        await cmd("달성률분포").callback(i, handle=handle)
+        await cmd("달성률분포").callback(i, options=True,handle=handle)
         modal = i.response.send_modal.call_args.args[0]
         components = modal.to_dict()["components"]
         for item, value in zip(components, ["14.9~15.0", "15500", "15750", ["SSS+"], ["all"]]):
@@ -281,16 +281,163 @@ async def public_previews(index):
             assert n == (min(15, len(view.result.rows)) if top else len(view.result.rows))
             (OUT / f"{name}.png").write_bytes(raw)
         await cmd("레이팅계산").callback(i, song="OV3RCLOCK", handle=handle)
-        payload = i.edit_original_response.call_args.kwargs
+        payload = i.followup.send.call_args.kwargs
         preview("rating.png", payload["view"], payload["embed"])
         await cmd("딱코계산").callback(i, current + 2, handle=handle)
-        payload = i.edit_original_response.call_args.kwargs
+        payload = i.followup.send.call_args.kwargs
         preview("exact.png", payload["view"], payload["embed"])
+
+
+async def integrated(index):
+    """Production callbacks, local song metadata and explicitly synthetic player/statistics."""
+    from song_lookup import SongLookup
+    import interactions
+    import maishift
+
+    song, sheet, _ = index.select(index.resolve_selection("系ぎて"), "remaster")
+    song = dict(song, aliases=["츠나기테", "잇기", "계승"])
+    sheet = dict(sheet, chartId=4375, ko="츠나기테")
+    view = bot.SongResultView(user_id=1, current_chart=song, current_p1_sheet=sheet)
+    preview("01-search.png", view, bot.make_song_embed(song, sheet, None), song=song)
+    for title, name in (("OV3RCLOCK", "02-note"), ("Glorious Crown", "03-zero")):
+        song, sheet, _ = index.select(index.resolve_selection(title))
+        (OUT / (name + ".png")).write_bytes(note_image(song, sheet))
+
+    songs, records, charts = [], [], {}
+    best = {"old": [], "new": []}
+    for song in index.songs:
+        for s in song["sheets"]:
+            level = round(s["internalLevelValue"] * 10)
+            group = s["era"]
+            if s["type"] == "utage" or not 140 <= level <= 146:
+                continue
+            k = len(charts) + 1
+            if len(best[group]) >= calc.LIMITS[group] and (group == "new" or k > 84):
+                continue
+            songs.append(dict(song, sheets=[dict(s, chartId=k)]))
+            kind = "DX" if s["type"] == "dx" else "STANDARD"
+            diff = s["difficulty"].upper().replace("REMASTER", "Re:MASTER")
+            charts[k] = calc.Chart(k, group, level, song["title"], kind + " " + diff)
+            if len(best[group]) < calc.LIMITS[group]:
+                score = 1004500 if level == 146 else calc.CAP
+                best[group].append(k)
+            else:
+                score = 986000
+            records.append(
+                dict(
+                    chartId=k,
+                    title=song["title"],
+                    type=kind,
+                    difficulty=diff,
+                    internalLevel=level,
+                    achievement=score,
+                    rating=calc.rating(level, score),
+                    combo="PLAYED",
+                )
+            )
+    for ids in best.values():
+        ids.sort(key=lambda k: -records[k - 1]["rating"])
+    current = sum(records[k - 1]["rating"] for ids in best.values() for k in ids)
+    shared = dict(handle="milk_test", region="intl")
+    profile = dict(shared, profile=dict(rating=current))
+    response = dict(shared, version=26, syncedAt="2026-12-01T08:30:00Z", records=records, best=best)
+
+    def buckets(path, *args):
+        a, b = map(int, path.split("rating=")[1].split("-"))
+        return dict(
+            band={"from": a, "to": b},
+            charts=[
+                dict(
+                    chartId=k,
+                    suppressed=False,
+                    players=137,
+                    counts=dict.fromkeys(stats.LOWER, 0) | {"SSS": (k * 17 + a // 50) % 130},
+                )
+                for k in charts
+            ],
+        )
+
+    i = Mock(
+        response=AsyncMock(),
+        followup=AsyncMock(),
+        edit_original_response=AsyncMock(),
+        delete_original_response=AsyncMock(),
+        message=AsyncMock(),
+        extras={},
+        data={},
+        guild_id=None,
+        channel_id=2,
+    )
+    i.user = Mock(id=1, display_name="테스트 사용자")
+    handle = shared["handle"]
+    cmd = bot.tree.get_command
+    with (
+        patch.object(bot, "_song_lookup", SongLookup(songs, [])),
+        patch.object(maishift, "profiles", {}),
+        patch.object(maishift, "request", side_effect=[profile, response] * 5),
+        patch.object(maishift, "public", side_effect=buckets),
+        patch.object(maimai_db, "cache", return_value=(0, {"version": 26})),
+        patch.object(calc, "catalogue", return_value=charts),
+    ):
+        for include, name in [(False, "04-auto"), (True, "05-include")]:
+            await cmd("달성률분포").callback(i, handle=handle, include_updated=include)
+            payload = i.followup.send.call_args.kwargs
+            view = payload["view"]
+            preview(name + ".png", view, payload["embed"])
+            if not include:
+                result = view.result
+                for filename, top, size in [
+                    ("06-top", True, None),
+                    ("07-full", False, None),
+                    ("08-split", False, 14),
+                ]:
+                    raw, n = list_page(result, 0, top15=top, size=size)
+                    if filename == "07-full":
+                        assert n == len(result.rows) > 18
+                    (OUT / (filename + ".png")).write_bytes(raw)
+        await cmd("마이시프트").get_command("기록").callback(i, handle=handle)
+        preview("09-public.png", None, i.followup.send.call_args.kwargs["embed"])
+        await cmd("딱코계산").callback(i, current + 2, handle=handle)
+        payload = i.followup.send.call_args.kwargs
+        preview("10-exact.png", payload["view"], payload["embed"])
+        i.command = cmd("딱코계산")
+        i.data = {"options": [dict(name="목표레이팅", value=current + 2), dict(name="핸들", value=handle)]}
+        await interactions.start(i)
+        try:
+            interactions.trace("공개 기록 캐시 만료 · 2/2 HTTP 502 · 1.4s")
+            raise maishift.Unavailable(
+                "마이시프트 서버에 일시적인 문제가 발생했습니다. 잠시 후 다시 시도해 주세요.",
+                reason="HTTP 502",
+            )
+        except maishift.Unavailable as exc:
+            await interactions.failure(i, exc)
+        payload = i.edit_original_response.call_args.kwargs
+        report = payload["view"]
+        preview("11-error.png", report, message=payload["content"])
+        admin = Mock(send=AsyncMock())
+        i.client.get_user.return_value = admin
+        await report.send.callback(i)
+        preview("12-sent.png", None, message=i.edit_original_response.call_args.kwargs["content"])
+        preview("13-admin.png", None, message=admin.send.call_args.args[0])
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "preview.sqlite3"
+        with maimai_db.connect() as source, closing(sqlite3.connect(path)) as dest:
+            source.backup(dest)
+        msg = Mock(guild=None, content="m!곡갱신", channel=Mock(spec=discord.DMChannel))
+        msg.author = Mock(id=bot.BOT_DEVELOPER_ID, bot=False, create_dm=AsyncMock(return_value=msg.channel))
+        progress = Mock(edit=AsyncMock())
+        msg.channel.send = AsyncMock(return_value=progress)
+        with patch.object(maimai_db, "DB", path), patch.dict(os.environ, MAISHIFT_API_KEY=""):
+            await bot.on_message(msg)
+        preview("14-refresh.png", None, progress.edit.call_args.kwargs["embed"], sample=False)
 
 
 async def main():
     OUT.mkdir(exist_ok=True, parents=True)
     index = maimai_db.index()
+    if "--integrated" in sys.argv:
+        return await integrated(index)
     if "--public" in sys.argv:
         return await public_previews(index)
     for n, title in enumerate(["OV3RCLOCK", "Glorious Crown"]):
@@ -356,7 +503,7 @@ async def main():
             with maimai_db.connect() as source, closing(sqlite3.connect(path)) as dest:
                 source.backup(dest)
             progress = Mock(edit=AsyncMock())
-            message = Mock(guild=None, content="m!곡db갱신", channel=Mock(spec=discord.DMChannel))
+            message = Mock(guild=None, content="m!곡갱신", channel=Mock(spec=discord.DMChannel))
             message.author = Mock(id=bot.BOT_DEVELOPER_ID, bot=False)
             message.author.create_dm = AsyncMock(return_value=message.channel)
             message.channel.send = AsyncMock(return_value=progress)

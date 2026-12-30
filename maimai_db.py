@@ -227,7 +227,7 @@ def merge(songs, shift, manifest, prior):
                         version=VERSIONS[remote["version"]],
                         regions={"intl": True},
                         era=era(remote["version"], shift["version"]),
-                        jacketUrl=remote.get("jacketUrl"),
+                        arcadeLevel=sheet.get("internalLevelValue"),
                     )
             if not sheet["regions"].get("intl"):
                 continue
@@ -274,8 +274,11 @@ def _changes(db, catalog, prior):
             modified.add(sid)
     for sid, kind, diff, data in db.execute("SELECT song,kind,diff,data FROM sheets"):
         old = json.loads(data)
+        old.pop("jacketUrl", None)
+        old.pop("arcadeLevel", None)
         old.pop("source", None)  # Legacy constant provenance is not a chart change.
-        if sid in songs and sheets.get((sid, kind, diff)) != old:
+        current = sheets.get((sid, kind, diff), {})
+        if sid in songs and {k:v for k,v in current.items() if k != "arcadeLevel"} != old:
             modified.add(sid)
     added = sheets.keys() - prior.keys()
     modified.update(sid for sid, _, _ in added if sid in existing)
@@ -291,7 +294,7 @@ def _changes(db, catalog, prior):
     )
 
 
-def refresh(force=False, *, report=False):
+def refresh(force=False, *, report=False, version_only=False):
     from maishift import public, Unavailable
 
     migrate()
@@ -312,7 +315,7 @@ def refresh(force=False, *, report=False):
         if os.getenv("MAISHIFT_API_KEY"):
             try:
                 shift = public(
-                    "songs", 10, int(os.getenv("MAISHIFT_SONG_TTL", 43200)), force, pending=pending
+                    "songs", 10, int(os.getenv("MAISHIFT_SONG_TTL", 43200)), force or version_only, pending=pending
                 )
             except Unavailable:
                 # Never publish a partial update over a working catalogue.
@@ -322,7 +325,7 @@ def refresh(force=False, *, report=False):
         elif not shift and any(v[0] for v in prior.values()):
             raise Unavailable("마이시프트 API 키와 캐시를 확인하세요.", reason="키 없음")
         age, manifest = cache("manifest")
-        if force or age >= int(os.getenv("MAI_NOTES_TTL", 86400)):
+        if not version_only and (force or age >= int(os.getenv("MAI_NOTES_TTL", 86400))):
             try:
                 response = requests.get(MANIFEST, timeout=20)
                 response.raise_for_status()
@@ -412,7 +415,10 @@ def index():
         for k, v in db.execute("SELECT song,name FROM aliases"):
             if k in catalog:
                 catalog[k].setdefault("aliases", []).append(v)
-    return SongLookup(list(catalog.values()), read_aliases(ALIAS_PATH))
+        version = db.execute("SELECT json_extract(data,'$.version') FROM cache WHERE key='songs'").fetchone()
+    lookup = SongLookup(list(catalog.values()), read_aliases(ALIAS_PATH))
+    lookup.version = version[0] if version else None
+    return lookup
 
 
 if __name__ == "__main__":

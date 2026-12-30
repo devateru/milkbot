@@ -4,6 +4,7 @@ import re
 from maimai_db import connect, VERSIONS
 
 import discord
+import interactions as ui
 
 
 # =========================================================
@@ -135,7 +136,7 @@ def limits(value):
     return float(m[1]), float(m[2])
 
 
-class SongFilterView(discord.ui.View):
+class SongFilterView(ui.View):
     def __init__(self, user_id, draw, state=None):
         super().__init__(timeout=300)
         self.user_id = user_id
@@ -172,7 +173,7 @@ class SongFilterView(discord.ui.View):
 
     @discord.ui.button(label="선곡", style=discord.ButtonStyle.primary)
     async def submit(self, i, b):
-        await i.response.defer()
+        await ui.start(i)
         await self.draw(i, build_result(self.state))
         self.stop()
 
@@ -190,7 +191,7 @@ class SongFilterView(discord.ui.View):
         await i.response.send_message("다음 필터 화면에 이 설정을 불러옵니다.", ephemeral=True)
 
 
-class SongModal(discord.ui.Modal):
+class SongModal(ui.Modal):
     def __init__(self, view, extra=False):
         super().__init__(title="버전 · 2P 설정" if extra else "랜덤선곡 필터", timeout=300)
         self.panel = view

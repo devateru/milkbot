@@ -10,6 +10,7 @@ from discord import app_commands
 import mai_calculator as calc
 import maimai_db
 import maishift
+import interactions as ui
 from distribution import chart_label
 from song_presentation import DIFFICULTY_ORDER
 
@@ -49,7 +50,7 @@ def build_player(index, data):
         charts = calc.catalogue(index.songs, remote)
         return calc.Player(data, charts, remote["version"])
     except (KeyError, TypeError, IndexError):
-        raise ValueError("국제판 개인 기록 또는 곡 정보가 누락되었습니다.") from None
+        raise ui.Problem("국제판 개인 기록 또는 곡 정보가 누락되었습니다.") from None
 
 
 def score_ranges(rows):
@@ -229,13 +230,20 @@ def combo_pages(search):
     return pages
 
 
-class Pager(discord.ui.View):
-    def __init__(self, pages):
+class Pager(ui.View):
+    def __init__(self, pages, uid=None):
         super().__init__(timeout=600)
+        self.uid = uid
         self.pages = pages
         self.page = 0
         self.prev.disabled = True
         self.next.disabled = len(pages) == 1
+
+    async def interaction_check(self, i):
+        if self.uid is None or i.user.id == self.uid:
+            return True
+        await i.response.send_message("명령어 실행자만 변경할 수 있습니다.", ephemeral=True)
+        return False
 
     async def turn(self, i, delta):
         self.page = max(0, min(self.page + delta, len(self.pages) - 1))
@@ -252,7 +260,7 @@ class Pager(discord.ui.View):
         await self.turn(i, 1)
 
 
-class Cancel(discord.ui.View):
+class Cancel(ui.View):
     def __init__(self):
         super().__init__(timeout=60)
         self.event = threading.Event()
@@ -264,8 +272,8 @@ class Cancel(discord.ui.View):
 
 
 class ComboPager(Pager):
-    def __init__(self, pages, search, busy):
-        super().__init__(pages)
+    def __init__(self, pages, search, busy, uid=None):
+        super().__init__(pages, uid)
         self.player = search.player
         self.target = search.target
         self.max_ap = search.max_ap
@@ -278,9 +286,16 @@ class ComboPager(Pager):
         limit = self.max_ap + delta
         if self.is_finished() or not 0 <= limit <= 2:
             return await i.response.defer()
-        self.stop()
-        await i.response.defer()
-        await show_combos(i, self.player, self.target, limit, self.busy)
+        if getattr(self, "adjusting", False):
+            return await i.response.defer()
+        self.adjusting = True
+        try:
+            ui.begin(i)
+            await i.response.defer()
+            if await show_combos(i, self.player, self.target, limit, self.busy, update=True):
+                self.stop()
+        finally:
+            self.adjusting = False
 
     @discord.ui.button(label="-", row=1)
     async def minus(self, i, b):
@@ -295,26 +310,39 @@ class ComboPager(Pager):
         await self.adjust(i, 1)
 
 
-async def show_combos(i, player, target, max_ap, busy):
+async def show_combos(i, player, target, max_ap, busy, *, private=True, update=False):
     search = calc.Search(player, target, max_ap)
     view = Cancel()
-    await i.edit_original_response(content="기록 조합 탐색 대기 중…", embed=None, view=view)
+    pending = "기록 조합 탐색 대기 중…"
+    if update:
+        progress = await i.followup.send(pending, ephemeral=True, view=view, wait=True)
+        edit = progress.edit
+    else:
+        edit = i.edit_original_response
+        await edit(content=pending, embed=None, view=view)
     try:
         async with busy:
             if view.event.is_set():
-                return await i.edit_original_response(content="탐색을 취소했습니다.", view=None)
-            await i.edit_original_response(content="B35 · B15 조합 탐색 중…", view=view)
+                await edit(content="탐색을 취소했습니다.", view=None)
+                return False
+            await edit(content="B35 · B15 조합 탐색 중…", view=view)
             task = asyncio.create_task(asyncio.to_thread(search.run, view.event))
             while not (await asyncio.wait([task], timeout=3))[0]:
-                await i.edit_original_response(
-                    content=f"탐색 중 · 후보 {search.visited:,}건 검사", view=view
-                )
+                await edit(content=f"탐색 중 · 후보 {search.visited:,}건 검사", view=view)
             await task
             pages = await asyncio.to_thread(combo_pages, search)
     finally:
         view.event.set()
         view.stop()
-    await i.edit_original_response(content=None, embed=pages[0], view=ComboPager(pages, search, busy))
+    pager = ComboPager(pages, search, busy, i.user.id)
+    if update:
+        await i.edit_original_response(embed=pages[0], view=pager)
+        await progress.delete()
+        return True
+    elif private:
+        await i.edit_original_response(content=None, embed=pages[0], view=pager)
+    else:
+        await ui.result(i, embed=pages[0], view=pager)
 
 
 def register(tree, index, autocomplete):
@@ -323,12 +351,8 @@ def register(tree, index, autocomplete):
     @tree.command(name="레이팅계산", description="상수 또는 곡으로 단곡 레이팅과 전체 상승량을 계산합니다.")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    @app_commands.rename(
-        song="곡제목", difficulty="난이도", constant="상수", user="유저", handle="핸들"
-    )
-    @app_commands.describe(
-        user="공개 기록을 조회할 Discord 사용자", handle="마이시프트 핸들 또는 프로필 URL"
-    )
+    @app_commands.rename(song="곡제목", difficulty="난이도", constant="상수", user="유저", handle="핸들")
+    @app_commands.describe(user="공개 기록을 조회할 Discord 사용자", handle="마이시프트 핸들 또는 프로필 URL")
     @app_commands.choices(
         difficulty=[
             app_commands.Choice(name="Re:MASTER" if k == "remaster" else k.upper(), value=k)
@@ -343,24 +367,34 @@ def register(tree, index, autocomplete):
         user: discord.User | None = None,
         handle: str = "",
     ):
-        await i.response.defer(ephemeral=True, thinking=True)
+        await ui.start(i)
         try:
             if user is not None and handle:
                 raise ValueError(maishift.ONE_TARGET)
-            chart, s, level = choose(index(), song, difficulty, constant)
-            data = await asyncio.to_thread(maishift.target_player, i.user.id, user, handle)
-            player = None
-            warning = None
-            if data and index() is None:
-                raise ValueError("곡 데이터를 준비 중입니다.")
-            if data and index():
-                try:
-                    player = await asyncio.to_thread(build_player, index(), data)
-                except ValueError as exc:
-                    label = f"@{data['handle']} · " if data.get("handle") else ""
-                    warning = f"{label}개인 예측 생략 · {exc}"
+            catalogue = index()
+            chart, s, level = choose(catalogue, song, difficulty, constant)
+            try:
+                data = await asyncio.to_thread(maishift.compatible_player, i.user.id, user, handle)
+                if data and catalogue is None:
+                    raise ui.Problem("곡 데이터를 준비 중입니다.")
+                if data:
+                    current = await asyncio.to_thread(maishift.current_index, catalogue, data)
+                    if current is not catalogue:
+                        chart, s, level = choose(current, song, difficulty, constant)
+                    player = await asyncio.to_thread(build_player, current, data)
+                else:
+                    player = None
+            except ui.Problem:
+                if not user and not handle:
+                    pages = await asyncio.to_thread(rating_pages, level, chart, s)
+                    await ui.result(i, embed=pages[0], view=Pager(pages, i.user.id))
+                raise
             pages = await asyncio.to_thread(rating_pages, level, chart, s, player)
-            await i.edit_original_response(content=warning, embed=pages[0], view=Pager(pages))
+            await ui.result(
+                i, private=bool(data and not (user or handle)), embed=pages[0], view=Pager(pages, i.user.id)
+            )
+        except ui.Problem as e:
+            await ui.failure(i, e)
         except ValueError as e:
             await i.edit_original_response(content=str(e))
 
@@ -370,32 +404,33 @@ def register(tree, index, autocomplete):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.rename(target="목표레이팅", user="유저", handle="핸들")
-    @app_commands.describe(
-        user="공개 기록을 조회할 Discord 사용자", handle="마이시프트 핸들 또는 프로필 URL"
-    )
+    @app_commands.describe(user="공개 기록을 조회할 Discord 사용자", handle="마이시프트 핸들 또는 프로필 URL")
     async def exact(
         i: discord.Interaction,
         target: app_commands.Range[int, 1],
         user: discord.User | None = None,
         handle: str = "",
     ):
-        await i.response.defer(ephemeral=True, thinking=True)
+        await ui.start(i)
         try:
             data = await asyncio.to_thread(
-                maishift.target_player, i.user.id, user, handle, refresh=True
+                maishift.compatible_player, i.user.id, user, handle
             )
             if not data:
                 raise ValueError("/마이시프트 연동을 실행하거나 공개 핸들을 입력하세요.")
             if not isinstance(data.get("rating"), int):
-                raise ValueError("현재 레이팅 정보가 없습니다.")
+                raise ui.Problem("현재 레이팅 정보가 없습니다.")
             if data["rating"] >= target and not data.get("stale"):
                 label = f"@{data['handle']} · " if data.get("handle") else ""
-                return await i.edit_original_response(
+                return await ui.result(i, private=not (user or handle),
                     content=f"{label}이미 달성했습니다. 현재 {data['rating']} · 목표 {target}\n{maishift.NOTICE}"
                 )
             if index() is None:
-                raise ValueError("곡 데이터를 준비 중입니다.")
-            player = await asyncio.to_thread(build_player, index(), data)
-            await show_combos(i, player, target, 0, busy)
+                raise ui.Problem("곡 데이터를 준비 중입니다.")
+            current = await asyncio.to_thread(maishift.current_index, index(), data)
+            player = await asyncio.to_thread(build_player, current, data)
+            await show_combos(i, player, target, 0, busy, private=not (user or handle))
+        except ui.Problem as e:
+            await ui.failure(i,e)
         except ValueError as e:
             await i.edit_original_response(content=str(e), view=None)

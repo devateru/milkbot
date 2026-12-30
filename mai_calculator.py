@@ -4,6 +4,7 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
 from time import monotonic
+from interactions import Problem
 
 CAP = 1005000
 LIMITS = {"new": 15, "old": 35}
@@ -90,7 +91,7 @@ class Move:
 
 def catalogue(songs, remote):
     if not remote or remote.get("region") != "intl" or not remote.get("songs"):
-        raise ValueError("국제판 마이시프트 곡 목록을 먼저 갱신하세요.")
+        raise Problem("국제판 마이시프트 곡 목록을 먼저 갱신하세요.")
     notes = {
         s["chartId"]: s.get("noteCounts") or {}
         for song in songs
@@ -109,7 +110,7 @@ def catalogue(songs, remote):
             )
             ceiling = 1000000 if notes.get(k, {}).get("break") == 0 else CAP
             if k in charts or song["version"] > remote["version"]:
-                raise ValueError("국제판 곡 목록의 버전 또는 채보 ID를 확인하세요.")
+                raise Problem("국제판 곡 목록의 버전 또는 채보 ID를 확인하세요.")
             charts[k] = Chart(
                 k,
                 group,
@@ -123,10 +124,14 @@ def catalogue(songs, remote):
 
 class Player:
     def __init__(self, data, charts, version):
-        if data.get("stale") or data.get("version") != version or not version:
-            raise ValueError("국제판 버전이나 동기화 시각이 다릅니다. 기록과 곡 목록을 갱신하세요.")
+        if data.get("stale"):
+            raise Problem("최신 개인 기록을 조회하지 못했습니다. 잠시 후 다시 시도하세요.")
+        if type(version) is not int or version <= 0:
+            raise Problem("곡 DB의 국제판 버전 정보가 없습니다.")
+        if type(data.get("version")) is not int or data["version"] != version:
+            raise Problem("개인 기록과 곡 DB의 국제판 버전이 다릅니다. 잠시 후 다시 시도하세요.")
         if not isinstance(data.get("rating"), int):
-            raise ValueError("현재 레이팅 정보가 없습니다.")
+            raise Problem("현재 레이팅 정보가 없습니다.")
         self.handle = data.get("handle") or ""
         self.current = data["rating"]
         self.charts = charts
@@ -139,13 +144,13 @@ class Player:
             k = r["chartId"]
             c = charts.get(k)
             if not c or c.level != r["internalLevel"] or k in self.records:
-                raise ValueError("곡 목록과 개인 기록의 채보 ID 또는 상수가 일치하지 않습니다.")
+                raise Problem("곡 목록과 개인 기록의 채보 ID 또는 상수가 일치하지 않습니다.")
             ap = r["combo"] in AP
             if ap and r["achievement"] < c.ceiling:
-                raise ValueError("AP 기록과 달성률이 일치하지 않습니다.")
+                raise Problem("AP 기록과 달성률이 일치하지 않습니다.")
             v = rating(c.level, r["achievement"], ap, version)
             if v != r["rating"]:
-                raise ValueError("단곡 레이팅을 재현하지 못했습니다. 상수·버전·AP를 확인하세요.")
+                raise Problem("단곡 레이팅을 재현하지 못했습니다. 상수·버전·AP를 확인하세요.")
             self.records[k] = r
             self.base[k] = v
         for group, n in LIMITS.items():
@@ -158,10 +163,10 @@ class Player:
                 or any(k not in self.records or charts[k].era != group for k in ids)
                 or sorted((self.base[k] for k in ids), reverse=True) != [v for v, k in rows]
             ):
-                raise ValueError(f"B{n} 기록이 누락되었거나 상수·신구곡 분류가 일치하지 않습니다.")
+                raise Problem(f"B{n} 기록이 누락되었거나 상수·신구곡 분류가 일치하지 않습니다.")
             self.top[group] = rows
         if self.total(()) != self.current:
-            raise ValueError(
+            raise Problem(
                 "현재 전체 레이팅이 계산 결과와 다릅니다. 마이시프트 기록을 다시 동기화하세요."
             )
 

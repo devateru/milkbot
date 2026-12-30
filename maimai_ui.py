@@ -9,6 +9,7 @@ from discord import app_commands
 import distribution as stats
 import maimai_image as art
 import maishift
+import interactions as ui
 
 
 def distribution_embed(result, page):
@@ -31,35 +32,45 @@ def distribution_embed(result, page):
     return embed
 
 
-async def images(interaction, result, offset=0, *, top15=False):
-    await interaction.response.defer(ephemeral=True, thinking=True)
+async def images(interaction, result, offset=0, *, top15=False, private=False, size=None):
+    await ui.start(interaction)
     end = min(len(result.rows), 15) if top15 else len(result.rows)
+    limit = getattr(interaction, "filesize_limit", 8 << 20)
+    size = size or min(end, art.row_limit(result.header))
     files = []
-    limit = min(getattr(interaction, "filesize_limit", 8 << 20), 8 << 20)
-    try:
-        while offset < end and len(files) < 5:
-            raw, n = await asyncio.to_thread(art.list_page, result, offset, limit, top15=top15)
-            files.append(discord.File(BytesIO(raw), filename=f"list-{offset + 1}-{offset + n}.png"))
-            offset += n
-        view = discord.ui.View(timeout=600)
-        if offset < end:
-            button = discord.ui.Button(label=f"이미지 계속 받기 ({offset + 1}번부터)")
+    first = offset
+    while offset < end and len(files) < 5:
+        raw, n = await asyncio.to_thread(art.list_page, result, offset, limit, top15=top15, size=size)
+        if n < min(end - offset, size):
+            if first:
+                raise ui.Problem("이미지 크기 제한이 바뀌었습니다. 전체 이미지를 다시 요청하세요.")
+            if files:
+                offset = first
+                files.clear()
+            size = n
+            continue
+        files.append(discord.File(BytesIO(raw), filename=f"list-{offset + 1}-{offset + n}.png"))
+        offset += n
+    view = ui.View(timeout=600)
+    if offset < end:
+        button = discord.ui.Button(label=f"이미지 계속 받기 ({offset + 1}번부터)")
 
-            async def more(i):
-                await images(i, result, offset, top15=top15)
+        async def more(i):
+            if private and i.user.id != interaction.user.id:
+                return await i.response.send_message("본인만 열 수 있습니다.", ephemeral=True)
+            await images(i, result, offset, top15=top15, private=private, size=size)
 
-            button.callback = more
-            view.add_item(button)
-        await interaction.followup.send(files=files, view=view, ephemeral=True)
-    except ValueError as e:
-        await interaction.followup.send(str(e), ephemeral=True)
+        button.callback = more
+        view.add_item(button)
+    await ui.result(interaction, files=files, view=view, private=private)
 
 
-class Pages(discord.ui.View):
-    def __init__(self, result, uid):
+class Pages(ui.View):
+    def __init__(self, result, uid, private=False):
         super().__init__(timeout=600)
         self.result = result
         self.uid = uid
+        self.private = private
         self.page = 0
         self.prev.disabled = True
         self.next.disabled = len(result.rows) <= 10
@@ -70,6 +81,8 @@ class Pages(discord.ui.View):
         return distribution_embed(self.result, self.page)
 
     async def interaction_check(self, i):
+        if not self.private and (i.data or {}).get("custom_id") in (self.full.custom_id, self.top.custom_id):
+            return True
         if i.user.id == self.uid:
             return True
         await i.response.send_message("명령어를 실행한 사용자만 조작할 수 있습니다.", ephemeral=True)
@@ -87,38 +100,58 @@ class Pages(discord.ui.View):
 
     @discord.ui.button(label="상위 15개 이미지", style=discord.ButtonStyle.primary, row=1)
     async def top(self, i, b):
-        await images(i, self.result, top15=True)
+        await images(i, self.result, top15=True, private=self.private)
 
     @discord.ui.button(label="전체 이미지", style=discord.ButtonStyle.primary, row=1)
     async def full(self, i, b):
-        await images(i, self.result)
+        await images(i, self.result, private=self.private)
 
 
-async def distribute(i, index, *values, user=None, handle=""):
-    await i.response.defer(thinking=True, ephemeral=True)
+async def distribute(i, index, *values, user=None, handle="", include_updated=False, personal_defaults=False):
+    await ui.start(i)
     try:
         if index is None:
-            raise ValueError("곡 데이터를 준비 중입니다.")
-        try:
-            data = await asyncio.to_thread(maishift.target_player, i.user.id, user, handle)
-        except ValueError:
-            if user is not None or handle or not values or not all(values[:3]):
-                raise
-            data = None
+            raise ui.Problem("곡 데이터를 준비 중입니다.")
+        auto = not values
+        explicit = bool(user or handle)
+        data = None
+        if auto or explicit or not all(values[:3]) or personal_defaults:
+            lookup = maishift.compatible_player if auto else maishift.target_player
+            data = await asyncio.to_thread(lookup, i.user.id, user, handle)
+        if (auto or personal_defaults) and not data:
+            raise ValueError(stats.MANUAL)
+        if auto:
+            index = await asyncio.to_thread(maishift.current_index, index, data)
         options = stats.filters(data, *values)
-        result = await asyncio.to_thread(stats.query, index.songs, data, options)
-        view = Pages(result, i.user.id)
-        await i.followup.send(embed=view.embed(), view=view, ephemeral=True)
+        result = await asyncio.to_thread(
+            stats.query, index.songs, data, options, preset=auto, include_updated=include_updated
+        )
+        private = not explicit and bool(data or personal_defaults)
+        view = Pages(result, i.user.id, private)
+        await ui.result(i, embed=view.embed(), view=view, private=private)
+    except ui.Problem as e:
+        await ui.failure(i, e)
     except ValueError as e:
         await i.followup.send(str(e), ephemeral=True)
 
 
-class DistributionModal(discord.ui.Modal, title="달성률분포 필터"):
-    def __init__(self, index, user=None, handle=""):
+class DistributionModal(ui.Modal, title="달성률분포 필터"):
+    def __init__(self, index, user=None, handle="", data=None, include_updated=False):
         super().__init__(timeout=300)
         self.index = index
         self.user = user
         self.handle = handle
+        self.include_updated = include_updated
+        defaults = [None, None, None]
+        if data and type(data.get("rating")) is int:
+            defaults[1:] = [str(data["rating"]), str(data["rating"] + 250)]
+            try:
+                a, b = stats.automatic(data, "new")
+                if (a, b) == stats.automatic(data, "old"):
+                    defaults[0] = f"{a / 10:.1f}~{b / 10:.1f}"
+            except ValueError:
+                pass
+        self.defaults = defaults if not (user or handle) else []
         for name, hint, n in [
             ("채보 상수 범위", "13.9~14.2", 12),
             ("최소 레이팅", "15740", 5),
@@ -128,7 +161,9 @@ class DistributionModal(discord.ui.Modal, title="달성률분포 필터"):
                 discord.ui.Label(
                     text=name,
                     description="기록이 있으면 빈칸은 자동 계산",
-                    component=discord.ui.TextInput(required=False, placeholder=hint, max_length=n),
+                    component=discord.ui.TextInput(
+                        required=False, placeholder=hint, max_length=n, default=defaults[len(self.children)]
+                    ),
                 )
             )
         for name, values in [("정렬 기준", {s: "≥ " + s for s in stats.SORTS}), ("수록 구분", stats.ERAS)]:
@@ -153,10 +188,12 @@ class DistributionModal(discord.ui.Modal, title="달성률분포 필터"):
             *(f.values[0] for f in fields[3:]),
             user=self.user,
             handle=self.handle,
+            include_updated=self.include_updated,
+            personal_defaults=any(v and field.value.strip() == v for field, v in zip(fields, self.defaults)),
         )
 
 
-class Confirm(discord.ui.Modal, title="마이시프트 연동 확인"):
+class Confirm(ui.Modal, title="마이시프트 연동 확인"):
     pin = discord.ui.Label(
         text="본인이 인증한 브라우저의 확인 번호",
         component=discord.ui.TextInput(min_length=10, max_length=10),
@@ -167,17 +204,19 @@ class Confirm(discord.ui.Modal, title="마이시프트 연동 확인"):
         self.state = state
 
     async def on_submit(self, i):
-        await i.response.defer(ephemeral=True, thinking=True)
+        await ui.start(i)
         try:
             item = maishift.consume(self.state, i.user.id, self.pin.component.value)
             await asyncio.to_thread(maishift.finish, item)
             reply = "연동했습니다. /마이시프트 기록으로 확인하세요."
+        except ui.Problem as e:
+            return await ui.failure(i, e)
         except ValueError as e:
             reply = str(e)
         await i.followup.send(reply, ephemeral=True)
 
 
-class Link(discord.ui.View):
+class Link(ui.View):
     def __init__(self, uid):
         super().__init__(timeout=600)
         self.state, url = maishift.start(uid)
@@ -192,23 +231,32 @@ def register(tree, index, ready):
     @tree.command(name="달성률분포", description="국제판 레이팅 구간별 달성률을 비교합니다.")
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    @app_commands.rename(options="옵션", user="유저", handle="핸들")
-    @app_commands.describe(
-        user="공개 기록을 조회할 Discord 사용자", handle="마이시프트 핸들 또는 프로필 URL"
-    )
+    @app_commands.rename(options="옵션", include_updated="갱신곡포함", user="유저", handle="핸들")
+    @app_commands.describe(include_updated="이미 갱신한 채보도 결과에 포함할지 선택합니다.")
+    @app_commands.describe(user="공개 기록을 조회할 Discord 사용자", handle="마이시프트 핸들 또는 프로필 URL")
     async def distribution(
-        i: discord.Interaction, options: bool = True, user: discord.User | None = None, handle: str = ""
+        i: discord.Interaction,
+        options: bool = False,
+        include_updated: bool = False,
+        user: discord.User | None = None,
+        handle: str = "",
     ):
         if user is not None and handle:
             return await i.response.send_message(maishift.ONE_TARGET, ephemeral=True)
         if options:
-            await i.response.send_modal(DistributionModal(index(), user, handle))
+            try:
+                data = await asyncio.to_thread(maishift.cached_player, i.user.id, user, handle)
+            except ui.Problem as e:
+                return await ui.failure(i, e)
+            except ValueError as e:
+                return await i.response.send_message(str(e), ephemeral=True)
+            await i.response.send_modal(DistributionModal(index(), user, handle, data, include_updated))
         else:
-            await distribute(i, index(), user=user, handle=handle)
+            await distribute(i, index(), user=user, handle=handle, include_updated=include_updated)
 
     group = app_commands.Group(
         name="마이시프트",
-        description="마이시프트 계정 연동과 기록 조회",
+        description="마이시프트 데이터로 기록을 조회합니다. 밀크봇은 SEGA와 관계없는 비공식 봇입니다.",
         allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
         allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=True, private_channel=True),
     )
@@ -230,25 +278,25 @@ def register(tree, index, ready):
 
     @group.command(name="해제", description="계정 연동을 해제하고 저장한 기록을 삭제합니다.")
     async def unlink(i: discord.Interaction):
-        await i.response.defer(ephemeral=True, thinking=True)
+        await ui.start(i)
         for key, item in list(maishift.pending.items()):
             if item["uid"] == i.user.id:
                 maishift.pending.pop(key)
         try:
             reply = await asyncio.to_thread(maishift.unlink, i.user.id)
+        except ui.Problem as e:
+            return await ui.failure(i, e)
         except ValueError as e:
             reply = str(e)
         await i.followup.send(reply, ephemeral=True)
 
     @group.command(name="기록", description="현재 레이팅과 B35·B15 또는 곡별 달성률을 조회합니다.")
     @app_commands.rename(song="곡", user="유저", handle="핸들")
-    @app_commands.describe(
-        user="공개 기록을 조회할 Discord 사용자", handle="마이시프트 핸들 또는 프로필 URL"
-    )
+    @app_commands.describe(user="공개 기록을 조회할 Discord 사용자", handle="마이시프트 핸들 또는 프로필 URL")
     async def records(
         i: discord.Interaction, song: str = "", user: discord.User | None = None, handle: str = ""
     ):
-        await i.response.defer(ephemeral=True, thinking=True)
+        await ui.start(i)
         try:
             data = await asyncio.to_thread(maishift.target_player, i.user.id, user, handle)
             if not data:
@@ -272,9 +320,9 @@ def register(tree, index, ready):
             else:
                 groups = [("B35", data["best"]["old"]), ("B15", data["best"]["new"])]
             title = "마이시프트 기록" + (f" · @{data['handle']}" if data.get("handle") else "")
-            summary = f"레이팅 {data['rating']} · {data['syncedAt']}" + (
-                " · 캐시" if data.get("stale") else ""
-            )
+            if data.get("stale"):
+                raise ui.Problem("최신 개인 기록을 조회하지 못했습니다.")
+            summary = f"레이팅 {data['rating']} · {data['syncedAt']}"
             embed = discord.Embed(title=title, description=summary, color=0xFA957E)
             lines = [title, summary]
             for name, keys in groups:
@@ -287,16 +335,15 @@ def register(tree, index, ready):
                         lines.append(f"{r['title']} · {info}")
                         if len(top) < 3:
                             top.append(f"{discord.utils.escape_markdown(r['title'][:80])} · {info}")
-                embed.add_field(
-                    name=name, value="\n".join(top) or "해당 기록이 없습니다.", inline=False
-                )
+                embed.add_field(name=name, value="\n".join(top) or "해당 기록이 없습니다.", inline=False)
             embed.set_footer(text="전체 기록은 첨부 파일에서 확인하세요 · " + maishift.NOTICE)
-            await i.followup.send(
+            await ui.result(
+                i,
                 embed=embed,
-                file=discord.File(
-                    BytesIO("\n".join(lines).encode("utf-8-sig")), filename="records.txt"
-                ),
-                ephemeral=True,
+                file=discord.File(BytesIO("\n".join(lines).encode("utf-8-sig")), filename="records.txt"),
+                private=not (user or handle),
             )
+        except ui.Problem as e:
+            await ui.failure(i, e)
         except ValueError as e:
             await i.followup.send(str(e), ephemeral=True)

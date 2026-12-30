@@ -1,6 +1,10 @@
 """maishift API v1. Public statistics and private, encrypted OAuth sessions."""
 
 import base64
+from concurrent.futures import Future
+from functools import wraps
+from copy import copy
+from inspect import signature
 from contextlib import closing, contextmanager
 import hashlib
 import json
@@ -19,6 +23,7 @@ from cryptography.fernet import Fernet, InvalidToken
 import requests
 
 import maimai_db as store
+from interactions import Problem, trace
 
 BASE = "https://maimai.shiftpsh.com"
 # ponytail: bounded lock stripes coalesce identical cache misses. Separate queues if busy.
@@ -33,7 +38,7 @@ profiles = {}
 profile_lock = threading.Lock()
 
 
-class Unavailable(ValueError):
+class Unavailable(Problem):
     def __init__(self, message="", *, reason=None):
         super().__init__(message)
         self.reason = reason
@@ -101,13 +106,15 @@ def request(path, cost, token=None, form=None):
     if token:
         headers["Authorization"] = "Bearer " + token
     # Public profile and level queries can take over 40 seconds on a cold cache.
-    timeout = 50 if path.startswith(("v1/profiles/", "v1/stats/level-charts?")) else 15
+    timeout = 50 if path.startswith(("v1/me", "v1/profiles/", "v1/stats/level-charts?")) else 15
     songs = path.startswith("v1/songs?")
     if songs:
         timeout = 30
     failure = None
     with slots:
-        attempts = 1 if form else 3  # An OAuth code or refresh token may already be spent.
+        personal = path.startswith(("v1/me", "v1/profiles/"))
+        route = "개인 기록" if personal else ("곡" if songs else "통계/인증")
+        attempts = 1 if form else (2 if personal else 3)  # An OAuth code or refresh token may already be spent.
         for attempt in range(attempts):
             pace(cost)
             started = time.monotonic()
@@ -122,6 +129,7 @@ def request(path, cost, token=None, form=None):
                     allow_redirects=False,
                 )
                 failure = f"HTTP {r.status_code}"
+                trace(f"{route} {attempt + 1}/{attempts} {failure} {time.monotonic()-started:.2f}s")
                 if songs:
                     logging.log(
                         logging.INFO if r.status_code == 200 else logging.WARNING,
@@ -135,7 +143,7 @@ def request(path, cost, token=None, form=None):
                         break
                     continue
                 if songs and 400 <= r.status_code < 500:
-                    raise Unavailable("마이시프트 곡 목록을 요청할 수 없습니다.", reason=failure)
+                    raise Unavailable("마이시프트 인증 또는 요청 오류입니다.", reason=failure)
                 if path == "oauth/revoke" and r.status_code in (200, 204):
                     return {}
                 if r.status_code == 200:
@@ -145,27 +153,43 @@ def request(path, cost, token=None, form=None):
                         r.status_code == 403
                         and r.json().get("error", {}).get("code") == "app_suspended"
                     ):
-                        raise ValueError("마이시프트 앱 이용이 정지되었습니다. 관리자에게 문의하세요.")
+                        raise Unavailable("마이시프트 앱 이용이 정지되었습니다. 관리자에게 문의하세요.",reason=failure)
                     raise ValueError(NO_PUBLIC)
                 if r.status_code in (400, 401) and (token or form):
                     error = r.json().get("error")
                     code = error.get("code") if isinstance(error, dict) else error
                     if code in ("invalid_token", "invalid_grant"):
                         raise Revoked("마이시프트 인증이 만료되었거나 철회되었습니다. 다시 연동하세요.")
+                if r.status_code == 401:
+                    raise Unavailable("마이시프트 인증에 실패했습니다.", reason=failure)
+                if r.status_code == 403:
+                    raise ValueError("마이시프트 조회 권한이 없습니다.")
+                if r.status_code == 404 and personal:
+                    raise ValueError("공개된 국제판 기록이 없습니다.")
                 if r.status_code < 500:
-                    raise ValueError("마이시프트 인증 또는 요청을 확인하세요. 만료 시 다시 연동하세요.")
+                    raise Unavailable("마이시프트 요청을 처리할 수 없습니다.", reason=failure)
                 delay = max(delay, retry_seconds(r.headers.get("Retry-After")))
-                if delay > 30:
+                if songs and delay > 2:
+                    logging.warning("마이시프트 곡 목록 Retry-After %d초", delay)
+                if delay > (60 if songs or personal else 30):
                     break
             except requests.Timeout:
                 failure = "응답 시간 초과"
             except (requests.RequestException, json.JSONDecodeError):
                 failure = "연결 또는 응답 형식 오류"
+            if not failure.startswith("HTTP "):
+                trace(f"{route} {attempt+1}/{attempts} {failure} {time.monotonic()-started:.2f}s")
             if songs and not failure.startswith("HTTP "):
                 logging.warning("마이시프트 국제판 곡 목록 · 시도 %d/%d · %s", attempt + 1, attempts, failure)
             if attempt + 1 < attempts:
                 time.sleep(delay)
-    raise Unavailable("마이시프트에 연결하지 못했습니다. 잠시 후 다시 시도하세요.", reason=failure)
+    if failure == "HTTP 429":
+        message = "마이시프트 호출 한도에 도달했습니다. 잠시 후 다시 시도하세요."
+    elif failure.startswith("HTTP 5"):
+        message = "마이시프트 서버에 일시적인 문제가 발생했습니다. 잠시 후 다시 시도해 주세요."
+    else:
+        message = f"마이시프트 {failure}. 잠시 후 다시 시도하세요."
+    raise Unavailable(message, reason=failure)
 
 
 def public(path, cost, ttl, force=False, *, pending=None):
@@ -178,6 +202,8 @@ def public(path, cost, ttl, force=False, *, pending=None):
             if result["region"] != "intl":
                 raise Unavailable("국제판 데이터가 아닙니다.")
             if path == "songs":
+                if type(result.get("version")) is not int or not result["version"]:
+                    raise Unavailable("국제판 곡 버전이 누락되었습니다.")
                 if not result["songs"] or old and len(result["songs"]) < 0.9 * len(old["songs"]):
                     raise Unavailable("곡 데이터가 불완전합니다.")
                 for song in result["songs"]:
@@ -207,7 +233,7 @@ def cipher():
     try:
         return Fernet(os.environ["MAISHIFT_TOKEN_KEY"])
     except (KeyError, ValueError):
-        raise ValueError("관리자가 마이시프트 암호화 키를 설정해야 합니다.") from None
+        raise Problem("관리자가 마이시프트 암호화 키를 설정해야 합니다.") from None
 
 
 @contextmanager
@@ -250,7 +276,7 @@ def load(uid):
         try:
             return json.loads(cipher().decrypt(row[0]))
         except InvalidToken:
-            raise ValueError("저장된 인증 정보를 읽을 수 없습니다. 관리자에게 문의하세요.") from None
+            raise Problem("저장된 인증 정보를 읽을 수 없습니다. 관리자에게 문의하세요.") from None
 
 
 def exchange(**form):
@@ -303,6 +329,43 @@ def expire_records():
             save(uid, session)
 
 
+def coalesced(read):
+    """Share in-flight record reads, including failures. Never keep a completed response here."""
+    running = {}
+    guard = threading.Lock()
+    identity = next(iter(signature(read).parameters))
+
+    @wraps(read)
+    def wrapped(*args, **kwargs):
+        key = args[0] if args else kwargs[identity]
+        with guard:
+            job = running.get(key)
+            if job is None:
+                job = running[key] = Future()
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            trace("진행 중인 기록 조회 공유")
+            error = job.exception()
+            if error is not None:
+                raise copy(error) from None
+            return job.result()
+        try:
+            value = read(*args, **kwargs)
+            job.set_result(value)
+            return value
+        except BaseException as exc:
+            job.set_exception(exc)
+            raise
+        finally:
+            with guard:
+                running.pop(key)
+
+    return wrapped
+
+
+@coalesced
 def player(uid, refresh=False):
     with accounts[uid % len(accounts)]:
         session = load(uid)
@@ -312,40 +375,50 @@ def player(uid, refresh=False):
         ttl = min(86400, int(os.getenv("MAISHIFT_PLAYER_TTL", 600)))
         if (
             old
-            and "version" in old
+            and not old.get("stale")
+            and type(old.get("version")) is int
             and time.time() - session["cached"] < (min(ttl, 10) if refresh else ttl)
         ):
+            trace(f"본인 기록 캐시 적중 · {time.time() - session['cached']:.0f}s")
             return old
+        trace(
+            "본인 기록 캐시 "
+            + ("없음" if not old else "stale" if old.get("stale") else "만료 또는 버전 확인")
+        )
         try:
             refresh_access(uid, session)
             me = request("v1/me?region=intl", 5, session["access"])
             if me["playerId"] != session["id"]:
-                raise ValueError("계정 정보가 일치하지 않습니다.")
+                raise Problem("계정 정보가 일치하지 않습니다.")
             records = request("v1/me/records?region=intl", 10, session["access"])
             if records["region"] != "intl" or not me.get("profile"):
                 raise ValueError("국제판 기록이 없습니다.")
             data = dict(
-                version=records.get("version"),
+                version=records["version"],
                 handle=records.get("handle") or me.get("handle") or "",
                 rating=me["profile"]["rating"],
                 syncedAt=records["syncedAt"],
                 records=records["records"],
                 best=records["best"],
             )
+            if (
+                type(data["version"]) is not int
+                or not isinstance(data["records"], list)
+                or not isinstance(data["best"], dict)
+            ):
+                raise Problem("최신 개인 기록이 불완전합니다.")
             session.update(data=data, cached=time.time())
             if "handle" in session:
                 session["handle"] = me.get("handle")
             save(uid, session)
             return data
         except (TypeError, KeyError):
-            raise ValueError("마이시프트 계정이나 개인 기록 정보가 누락되었습니다.") from None
+            raise Problem("마이시프트 계정이나 개인 기록 정보가 누락되었습니다.") from None
         except Revoked:
             forget(uid)
             raise
-        except Unavailable:
-            if old and time.time() - session["cached"] < 86400:
-                return dict(old, stale=True)
-            raise
+        except Unavailable as exc:
+            raise Unavailable("최신 개인 기록 조회 실패 · " + str(exc), reason=exc.reason) from exc
 
 
 def parse_handle(value):
@@ -369,11 +442,7 @@ def parse_handle(value):
         value = unquote(parts[1])
     else:
         value = value.removeprefix("@")
-    if (
-        not 1 <= len(value) <= 32
-        or value in (".", "..")
-        or not all(c.isalnum() or c in "._-" for c in value)
-    ):
+    if not 1 <= len(value) <= 32 or value in (".", "..") or not all(c.isalnum() or c in "._-" for c in value):
         raise ValueError(error)
     return value
 
@@ -385,6 +454,7 @@ def expire_profiles():
                 del profiles[key]
 
 
+@coalesced
 def public_player(handle, refresh=False):
     # Only public endpoints. Never persist these responses or fall back to stale records.
     path = "v1/profiles/" + quote(handle, safe="")
@@ -392,9 +462,10 @@ def public_player(handle, refresh=False):
     with locks[hash(path) % len(locks)]:
         with profile_lock:
             cached = profiles.get(handle)
-            if cached and time.monotonic() - cached[0] < ttl:
+            if cached and not cached[1].get("stale") and time.monotonic() - cached[0] < ttl:
+                trace("공개 기록 캐시 적중")
                 return cached[1]
-            profiles.pop(handle, None)
+            trace("공개 기록 캐시 만료 또는 없음")
         me = request(path + "?region=intl", 5)
         if (
             not isinstance(me, dict)
@@ -412,7 +483,8 @@ def public_player(handle, refresh=False):
         ):
             raise ValueError(NO_PUBLIC)
         if (
-            not isinstance(me["profile"].get("rating"), int)
+            type(data.get("version")) is not int
+            or not isinstance(me["profile"].get("rating"), int)
             or not data.get("syncedAt")
             or not isinstance(data["records"], list)
             or not all(
@@ -424,7 +496,7 @@ def public_player(handle, refresh=False):
             or not isinstance(data.get("best"), dict)
             or not all(isinstance(data["best"].get(k), list) for k in ("old", "new"))
         ):
-            raise ValueError("공개 기록 정보가 불완전합니다. 나중에 다시 시도하세요.")
+            raise Problem("공개 기록 정보가 불완전합니다. 나중에 다시 시도하세요.")
         data = dict(data, rating=me["profile"]["rating"])
         with profile_lock:
             if len(profiles) >= 16:
@@ -433,21 +505,94 @@ def public_player(handle, refresh=False):
         return data
 
 
+def cached_player(uid, user=None, handle=""):
+    # A modal must open within 3 s. Only prefill from a local, unexpired snapshot.
+    ttl = min(86400, int(os.getenv("MAISHIFT_PLAYER_TTL", 600)))
+    if user is not None:
+        handle = mention_handle(user)
+    if handle:
+        with profile_lock:
+            cached = profiles.get(parse_handle(handle))
+            data = cached[1] if cached and time.monotonic() - cached[0] < min(ttl, 60) else None
+    else:
+        session = load(uid)
+        data = session.get("data") if session and time.time() - session.get("cached", 0) < ttl else None
+    return data if data and not data.get("stale") else None
+
+
+def mention_handle(user):
+    with users() as db:
+        row = db.execute("SELECT handle FROM mentions WHERE uid=?", (user.id,)).fetchone()
+    if not row:
+        raise ValueError("연동된 공개 핸들이 없습니다. 마이시프트 핸들을 직접 입력하세요.")
+    try:
+        return cipher().decrypt(row[0]).decode()
+    except InvalidToken:
+        raise Problem("연동 정보를 확인할 수 없습니다. 핸들을 직접 입력하세요.") from None
+
+
 def target_player(uid, user=None, handle="", *, refresh=False):
     if user is not None:
         if handle:
             raise ValueError(ONE_TARGET)
-        with users() as db:
-            row = db.execute("SELECT handle FROM mentions WHERE uid=?", (user.id,)).fetchone()
-        if not row:
-            raise ValueError("연동된 공개 핸들이 없습니다. 마이시프트 핸들을 직접 입력하세요.")
-        try:
-            handle = cipher().decrypt(row[0]).decode()
-        except InvalidToken:
-            raise ValueError("연동 정보를 확인할 수 없습니다. 핸들을 직접 입력하세요.") from None
+        handle = mention_handle(user)
     if handle:
         return public_player(parse_handle(handle), refresh)
     return player(uid, refresh=refresh)
+
+
+_catalogue_lock = threading.Lock()
+_next_repair = 0.0
+
+
+def compatible_player(uid, user=None, handle=""):
+    """Try one repair of the older snapshot only, never a recursive retry."""
+    global _next_repair
+    data = target_player(uid, user, handle)
+    if not data:
+        return None
+    age, catalogue = store.cache("songs")
+    version = (catalogue or {}).get("version")
+    actual = data.get("version")
+    trace(
+        f"기록 버전 {actual if type(actual) is int else type(actual).__name__} · 곡 DB {version if type(version) is int else type(version).__name__} · DB 경과 {age:.0f}s"
+    )
+    if data.get("stale"):
+        raise Problem("최신 개인 기록을 조회하지 못했습니다.")
+    if type(version) is not int or not version or (type(actual) is int and actual > version):
+        with _catalogue_lock:
+            version = (store.cache("songs")[1] or {}).get("version")
+            if (
+                type(version) is not int or not version or (type(actual) is int and actual > version)
+            ) and time.monotonic() >= _next_repair:
+                _next_repair = time.monotonic() + 300
+                trace("곡 DB 버전 자동 갱신")
+                try:
+                    store.refresh(version_only=True)
+                except Problem:
+                    raise
+                except (ValueError, requests.RequestException, sqlite3.Error) as exc:
+                    raise Problem("국제판 곡 DB 버전 갱신에 실패했습니다. 잠시 후 다시 시도하세요.") from exc
+                version = (store.cache("songs")[1] or {}).get("version")
+    elif type(actual) is not int or actual < version:
+        trace("개인 기록 버전 다시 확인")
+        data = target_player(uid, user, handle, refresh=True)
+    if type(version) is not int or not version:
+        raise Problem("곡 DB의 국제판 버전 정보가 없습니다.")
+    if not data or data.get("stale") or type(data.get("version")) is not int:
+        raise Problem("최신 개인 기록의 버전을 확인할 수 없습니다.")
+    if data["version"] != version:
+        raise Problem("개인 기록과 곡 DB의 국제판 버전이 다릅니다. 잠시 후 다시 시도하세요.")
+    return data
+
+
+def current_index(index, data):
+    # A repair can commit before the periodic in-memory reload.
+    if index and getattr(index, "version", data["version"]) != data["version"]:
+        index = store.index()
+        if not index or index.version != data["version"]:
+            raise Problem("개인 기록과 곡 DB의 국제판 버전이 다릅니다.")
+    return index
 
 
 def unlink(uid):
@@ -458,6 +603,8 @@ def unlink(uid):
         forget(uid)
         try:
             request("oauth/revoke", 1, form={"token": session["refresh"]})
+        except Unavailable as exc:
+            raise Problem("저장된 정보를 삭제했습니다. 마이시프트 설정에서도 앱 권한을 해제하세요.") from exc
         except ValueError:
             return "저장된 정보를 삭제했습니다. 마이시프트 설정에서도 앱 권한을 해제하세요."
         return "연동을 해제하고 저장된 기록을 삭제했습니다."

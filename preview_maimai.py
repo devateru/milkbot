@@ -19,7 +19,8 @@ import maimai_db
 from maimai_image import text, jacket, cover, note_image, list_page
 from maimai_ui import Pages
 import discord
-import threading
+import combo
+import combo_tree
 import mai_calculator as calc
 import rating_ui as ui
 from song_filter import SongFilterView, SongModal, FilterState
@@ -292,7 +293,7 @@ async def public_previews(index):
         preview("rating.png", payload["view"], payload["embed"])
         await cmd("딱코계산").callback(i, current + 2, handle=handle)
         payload = i.edit_original_response.call_args.kwargs
-        preview("exact.png", payload["view"], payload["embed"])
+        (OUT / "exact.png").write_bytes(payload["attachments"][0].fp.read())
 
 
 async def integrated(index):
@@ -406,7 +407,7 @@ async def integrated(index):
         preview("09-public.png", None, i.edit_original_response.call_args.kwargs["embed"])
         await cmd("딱코계산").callback(i, current + 2, handle=handle)
         payload = i.edit_original_response.call_args.kwargs
-        preview("10-exact.png", payload["view"], payload["embed"])
+        (OUT / "10-exact.png").write_bytes(payload["attachments"][0].fp.read())
         i.command = cmd("딱코계산")
         i.data = {"options": [dict(name="목표레이팅", value=current + 2), dict(name="핸들", value=handle)]}
         await interactions.start(i)
@@ -534,9 +535,8 @@ async def main():
         ("15-multiple", 4, 0),
         ("16-two-ap", 15, 2),
     ]:
-        search = calc.Search(p, p.current + delta, limit).run(threading.Event())
-        pages = ui.combo_pages(search)
-        preview(name + ".png", ui.ComboPager(pages, search, asyncio.Lock()), pages[0])
+        plan = combo.Plan(p, p.current + delta, limit).run()
+        (OUT / (name + ".png")).write_bytes(combo_tree.trees(plan, None)[0])
 
 
 def example_player():

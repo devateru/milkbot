@@ -4,7 +4,7 @@ import asyncio
 from bisect import bisect_right
 from decimal import Decimal
 from itertools import groupby
-import threading
+import combo_ui
 
 import discord
 from discord import app_commands
@@ -295,94 +295,6 @@ class Pager(ui.View):
         await self.turn(i, 1)
 
 
-class Cancel(ui.View):
-    def __init__(self, uid):
-        super().__init__(timeout=60)
-        self.uid = uid
-        self.event = threading.Event()
-
-    @discord.ui.button(label="탐색 취소", style=discord.ButtonStyle.danger)
-    async def cancel(self, i, b):
-        if i.user.id != self.uid:
-            return await i.response.send_message("실행자만 취소할 수 있습니다.", ephemeral=True)
-        self.event.set()
-        await i.response.defer()
-
-
-class ComboPager(Pager):
-    def __init__(self, pages, search, busy, uid=None):
-        super().__init__(pages, uid)
-        self.player = search.player
-        self.target = search.goal
-        self.ap_count = search.ap_count
-        self.busy = busy
-        self.minus.disabled = self.ap_count == 0
-        self.limit = min(2, self.target - self.player.current) if self.player.version >= 25 else 0
-        self.plus.disabled = self.ap_count >= self.limit
-        self.count.label = f"AP 개수: {self.ap_count}개"
-
-    async def adjust(self, i, delta):
-        limit = self.ap_count + delta
-        if self.is_finished() or not 0 <= limit <= self.limit:
-            return await i.response.defer()
-        if getattr(self, "adjusting", False):
-            return await i.response.defer()
-        self.adjusting = True
-        try:
-            ui.begin(i)
-            if await show_combos(i, self.player, self.target, limit, self.busy, update=True):
-                self.stop()
-        finally:
-            self.adjusting = False
-            if not self.is_finished():
-                await i.edit_original_response(content=None, embed=self.pages[self.page], view=self)
-
-    @discord.ui.button(label="-", row=1)
-    async def minus(self, i, b):
-        await self.adjust(i, -1)
-
-    @discord.ui.button(label="AP 개수: 0개", row=1, disabled=True)
-    async def count(self, i, b):
-        await i.response.defer()
-
-    @discord.ui.button(label="+", row=1)
-    async def plus(self, i, b):
-        await self.adjust(i, 1)
-
-
-async def show_combos(i, player, target, ap_count, busy, *, private=False, update=False):
-    search = calc.Search(player, target, ap_count)
-    view = Cancel(i.user.id)
-    edit = i.edit_original_response
-    pending = f"AP {ap_count}개 · 기록 조합 탐색 대기 중…"
-    if update:
-        await i.response.edit_message(content=pending, embed=None, view=view)
-    elif private:
-        progress = await ui.private_reply(i, pending, view=view)
-        edit = progress.edit
-    else:
-        await edit(content=pending, embed=None, view=view)
-    try:
-        async with busy:
-            if view.event.is_set():
-                await edit(content="탐색을 취소했습니다.", view=None)
-                return False
-            await edit(content=f"AP {ap_count}개 · B35 · B15 조합 탐색 중…", view=view)
-            task = asyncio.create_task(asyncio.to_thread(search.run, view.event))
-            while not (await asyncio.wait([task], timeout=3))[0]:
-                await edit(content=f"탐색 중 · 후보 {search.visited:,}건 검사", view=view)
-            await task
-            if update and view.event.is_set():
-                return False
-            pages = await asyncio.to_thread(combo_pages, search)
-    finally:
-        view.event.set()
-        view.stop()
-    pager = ComboPager(pages, search, busy, i.user.id)
-    await edit(content=None, embed=pages[0], view=pager)
-    return True
-
-
 def register(tree, index, autocomplete):
     busy = asyncio.Lock()
 
@@ -470,7 +382,31 @@ def register(tree, index, autocomplete):
                 raise ui.Problem("곡 데이터를 준비 중입니다.")
             current = await asyncio.to_thread(maishift.current_index, index(), data)
             player = await asyncio.to_thread(build_player, current, data)
-            await show_combos(i, player, target, 0, busy, private=private)
+            uid = i.user.id
+            synced_at = data.get("syncedAt")
+            public_handle = "" if private else player.handle
+
+            def refresh(previous, catalog):
+                if not private and not public_handle:
+                    raise ValueError("공개 핸들을 확인할 수 없습니다.")
+                cached = maishift.cached_player(uid, handle=public_handle)
+                latest = index()
+                if (
+                    cached and cached.get("syncedAt") == synced_at
+                    and cached.get("handle") == previous.handle
+                    and cached.get("rating") == previous.current
+                    and latest is catalog and cached.get("version") == previous.version
+                ):
+                    return previous, catalog
+                updated = maishift.compatible_player(uid, handle=public_handle)
+                if not updated or updated.get("handle") != previous.handle:
+                    raise ValueError("연동 계정이 변경되었습니다. 다시 조회하세요.")
+                if not latest:
+                    raise ui.Problem("곡 데이터를 준비 중입니다.")
+                latest = maishift.current_index(latest, updated)
+                return build_player(latest, updated), latest
+
+            await combo_ui.show(i, player, target, busy, current, private, refresh)
         except ui.Problem as e:
             await ui.failure(i,e)
         except ValueError as e:

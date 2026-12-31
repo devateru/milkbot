@@ -317,24 +317,20 @@ class APButtons(unittest.IsolatedAsyncioTestCase):
         p = example_player()
         target = p.current + 15
         i = Mock(response=AsyncMock(), edit_original_response=AsyncMock(), followup=AsyncMock())
-        with patch("maishift.player") as get:
-            await ui.show_combos(i, p, target, 0, asyncio.Lock())
+        import combo_ui
+        with patch("maishift.player") as get, patch("combo_ui.combo.cached_stats",return_value={}):
+            await combo_ui.show(i,p,target,asyncio.Lock(),None,False,None)
             for limit, delta in [(0, 1), (1, 1), (2, -1), (1, -1), (0, 0)]:
                 view = i.edit_original_response.call_args.kwargs["view"]
-                self.assertIs(view.player, p)
-                self.assertEqual(view.target, target)
-                self.assertEqual(view.page, 0)
+                self.assertIs(view.session.plan.p,p)
+                self.assertEqual(view.session.plan.target,target)
                 self.assertEqual(view.count.label, f"AP 개수: {limit}개")
                 self.assertTrue(view.count.disabled)
                 self.assertEqual((view.minus.disabled, view.plus.disabled), (limit == 0, limit == 2))
-                self.assertFalse(any("AP" in f.value for page in view.pages for f in page.fields))
-                self.assertNotIn("AP 조합", str(view.to_components()))
-                if limit:
-                    self.assertIn(f"AP +{limit} · 남은 필요량 +{15-limit}", view.pages[0].description)
-                await view.next.callback(i)
-                self.assertEqual(view.page, 1)
+                for path in view.session.plan.ranked():
+                    self.assertLessEqual(sum(m.ap for m in path),limit)
+                    self.assertEqual(p.total(path),target)
                 if delta:
                     await (view.plus if delta > 0 else view.minus).callback(i)
-                    self.assertIn(f"AP {limit + delta}개", i.response.edit_message.call_args.kwargs["content"])
                     i.followup.send.assert_not_called()
             get.assert_not_called()

@@ -107,6 +107,17 @@ class Database(unittest.IsolatedAsyncioTestCase):
         db.save_cache("manifest", dict(charts=[], songs={}))
         self.enterContext(patch("maimai_db.get_data", return_value=([SONG], 0)))
 
+    async def test_cached_combo_stats_only(self):
+        import combo
+        row=dict(chartId=42,players=15,suppressed=False)
+        db.save_cache("stats/level-charts?level=14&rating=15500-15750",
+                      dict(band={"from":15500,"to":15750},charts=[row,dict(chartId=43,suppressed=True)]))
+        with patch("maishift.request",side_effect=AssertionError):
+            self.assertEqual(combo.cached_stats(15500),{42:row})
+            self.assertFalse(combo.cached_stats(15750))
+            with patch.dict(os.environ,MAISHIFT_STATS_TTL="0"):
+                self.assertFalse(combo.cached_stats(15500))
+
     async def test_alias_preset_backup_and_failure(self):
         db.refresh()
         uid, name, _ = db.alias_change("a", "  밀크   스타 ", 1)
@@ -596,8 +607,9 @@ class Database(unittest.IsolatedAsyncioTestCase):
             self.assertIn("B15 편입", embed.description)
             await commands[2].callback(i, 320, handle="example")
             reply = i.edit_original_response.call_args.kwargs
-            self.assertIn("@example", reply["embed"].title)
-            self.assertIn("(+1)", reply["embed"].fields[0].value)
+            self.assertEqual(reply["view"].session.plan.p.handle,"example")
+            self.assertEqual(reply["view"].session.plan.final,320)
+            self.assertEqual(reply["attachments"][0].filename,"route-1.png")
             await reply["view"].plus.callback(i)
             self.assertEqual(i.edit_original_response.call_args.kwargs["view"].ap_count, 1)
             await commands[3].callback(i, handle="example")
@@ -644,8 +656,9 @@ class Database(unittest.IsolatedAsyncioTestCase):
                 await exact.callback(i, 333)
                 get.assert_called_once()
                 self.assertTrue(i.followup.send.call_args.kwargs["ephemeral"])
-                private = i.followup.send.return_value.edit.call_args.kwargs["embed"]
-                self.assertEqual(private.fields[0].name, "조합 1 · 1회")
+                private = i.followup.send.return_value.edit.call_args.kwargs
+                self.assertTrue(private["view"].session.private)
+                self.assertEqual(private["view"].session.plan.final,333)
             with (
                 patch("maishift.load", return_value={"handle": "example"}),
                 patch("maishift.public_player", return_value=dict(fixture, handle="example")),
@@ -663,7 +676,7 @@ class Database(unittest.IsolatedAsyncioTestCase):
                 i.response.defer.assert_called_with(thinking=True, ephemeral=False)
                 i.followup.send.assert_not_called()
                 i.delete_original_response.assert_not_called()
-                self.assertIn("@example", reply["embed"].title)
+                self.assertEqual(reply["view"].session.plan.p.handle, "example")
             await bot.randsong.callback(i, True)
             self.assertIsInstance(i.response.send_modal.call_args.args[0], SongModal)
 

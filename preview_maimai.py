@@ -64,6 +64,11 @@ def preview(filename, view, embed=None, message="", song=None, *, sample=True):
     y = 102
     if embed:
         data = embed.to_dict()
+        for field in data.get("fields", []):
+            if field["name"] == "\u200b" and "\n" in field["value"]:
+                label, field["value"] = field["value"].split("\n", 1)
+                field["linked"] = "](" in label
+                field["name"] = re.sub(r"\[(.*?)\]\(https://[^)]+\)", r"\1", label)
         footer = data.get("footer", {}).get("text", "").splitlines()
         inline = bool(embed.fields) and all(f.inline for f in embed.fields)
         h = (
@@ -112,19 +117,21 @@ def preview(filename, view, embed=None, message="", song=None, *, sample=True):
                     y += 90
                 continue
             label = clean(field["name"])
+            color = "#78baff" if field.get("linked") else FG
             if label.startswith("☑ "):
                 d.rounded_rectangle((66, y + 9, 90, y + 33), 4, fill="#44b689")
                 d.line([(71, y + 21), (77, y + 27), (86, y + 15)], FG, 3)
-                text(d, 101, y + 21, label[2:], 26, FG, 786, bold=True)
+                text(d, 101, y + 21, label[2:], 26, color, 786, bold=True)
             else:
-                text(d, 66, y + 21, label, 26, FG, 650 if song else 825, bold=True)
+                text(d, 66, y + 21, label, 26, color, 650 if song else 825, bold=True)
             value = clean(field["value"])
             if "█" in value or "░" in value:
-                bar, pct = value.split(maxsplit=1)
+                level, bar, pct = value.split(maxsplit=2)
+                text(d, 66, y + 58, level, 25, FG, bold=True)
                 for i, t in enumerate(bar):
-                    x = 67 + i * 21
+                    x = 142 + i * 21
                     d.rectangle((x, y + 48, x + 18, y + 68), FG if t == "█" else "#565963")
-                text(d, 345, y + 58, pct, 25, FG, bold=True)
+                text(d, 419, y + 58, pct, 25, FG, bold=True)
             else:
                 for j, line in enumerate(value.split("\n")):
                     if j:
@@ -275,7 +282,7 @@ async def public_previews(index):
         await modal.on_submit(i)
         payload = i.edit_original_response.call_args.kwargs
         view = payload["view"]
-        preview("distribution.png", view, payload["embed"])
+        preview("distribution.png", view, view.embed())
         for name, top in [("top15", True), ("list", False)]:
             raw, n = list_page(view.result, 0, top15=top)
             assert n == (min(15, len(view.result.rows)) if top else len(view.result.rows))
@@ -383,7 +390,7 @@ async def integrated(index):
             await cmd("달성률분포").callback(i, handle=handle, include_updated=include)
             payload = i.edit_original_response.call_args.kwargs
             view = payload["view"]
-            preview(name + ".png", view, payload["embed"])
+            preview(name + ".png", view, view.embed())
             if not include:
                 result = view.result
                 for filename, top, size in [

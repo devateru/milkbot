@@ -511,6 +511,9 @@ class Database(unittest.IsolatedAsyncioTestCase):
             result = i.edit_original_response.call_args.kwargs["view"].result
             self.assertEqual(result.handle, "example")
             self.assertIn("15740~15990", result.header)
+            footer = ui.distribution_embed(result, 0).footer.text
+            self.assertIn("15500–15750 구간 4% 반영", footer)
+            self.assertIn("15750–16000 구간 96% 반영", footer)
             i.followup.send.assert_not_called()
             i.delete_original_response.assert_not_called()
             self.assertIn("신곡 14.0~14.6 · 구곡 14.2~14.8", result.header)
@@ -541,7 +544,8 @@ class Database(unittest.IsolatedAsyncioTestCase):
             i.delete_original_response.assert_not_called()
             reply = i.edit_original_response.call_args.kwargs
             self.assertFalse(reply["view"].private)
-            self.assertIn("신곡 14.0~14.6 · 구곡 14.0~14.6", reply["embed"].description)
+            self.assertEqual(reply["attachments"][0].filename, "top15.png")
+            self.assertIn("신곡 14.0~14.6 · 구곡 14.0~14.6", reply["view"].result.header)
 
     async def test_public_callbacks(self):
         with patch.dict(os.environ, DISCORD_TOKEN="test", BOT_DEVELOPER_ID="1"):
@@ -580,8 +584,12 @@ class Database(unittest.IsolatedAsyncioTestCase):
             i.delete_original_response.assert_not_called()
             self.assertEqual(reply["view"].uid, 7)
             self.assertEqual(reply["view"].result.handle, "example")
-            self.assertIn("@example", reply["embed"].title)
-            self.assertIn("☑", reply["embed"].fields[0].name)
+            self.assertEqual(reply["attachments"][0].filename, "top15.png")
+            await reply["view"].full.callback(i)
+            embed = i.response.edit_message.call_args.kwargs["embed"]
+            self.assertIn("@example", embed.title)
+            self.assertIn("☑", embed.fields[0].value)
+            self.assertIn(f"[Title]({api.BASE}/songs/33)", embed.fields[0].value)
             await commands[1].callback(i, song="Title", handle="example")
             embed = i.edit_original_response.call_args.kwargs["embed"]
             self.assertIn("@example", embed.description)
@@ -944,7 +952,7 @@ class Statistics(unittest.IsolatedAsyncioTestCase):
         result = stats.Result("header", "", rows, "test")
         view = ui.Pages(result, 1)
         view.page = 1
-        self.assertEqual([b.label for b in view.children][-2:], ["상위 15개 이미지", "전체 이미지"])
+        self.assertEqual([b.label for b in view.children], ["전체 보기"])
         i = Mock(response=AsyncMock(), followup=AsyncMock(), filesize_limit=8000000, edit_original_response=AsyncMock(), delete_original_response=AsyncMock())
         with patch.object(art, "text", wraps=art.text) as draw:
             await view.top.callback(i)
@@ -963,8 +971,16 @@ class Statistics(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(art.list_page(result, 14, top15=True)[1], 1)
         await view.full.callback(i)
         i.delete_original_response.assert_not_called()
-        files = i.edit_original_response.call_args.kwargs["attachments"]
-        self.assertEqual([f.filename for f in files], ["list-1-20.png"])
+        full = i.response.edit_message.call_args.kwargs
+        self.assertEqual(full["attachments"], [])
+        self.assertIn("곡10", full["embed"].fields[0].value)
+        self.assertEqual([b.label for b in view.children], ["이전 페이지", "다음 페이지", "상위 15개 이미지"])
+        with patch.object(art, "list_page", side_effect=AssertionError):
+            await view.top.callback(i)
+            self.assertIsNone(i.edit_original_response.call_args.kwargs["embed"])
+            await view.full.callback(i)
+        self.assertEqual(view.page, 1)
+        i.followup.send.assert_not_called()
 
     async def test_checked_rows_and_paging(self):
         charts = [dict(SONG, title=str(i), sheets=[dict(SHEET, chartId=i)]) for i in range(19)]
@@ -988,7 +1004,7 @@ class Statistics(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIsNone(result.rows[-1][2])
         view = ui.Pages(result, 1)
-        self.assertTrue(view.embed().fields[0].name.startswith("☑"))
+        self.assertIn("☑", view.embed().fields[0].value)
         self.assertIn("적용 레이팅", view.embed().description)
         self.assertEqual(result.source, "maishift 데이터")
         self.assertEqual(len(view.embed().fields), 10)
@@ -996,6 +1012,7 @@ class Statistics(unittest.IsolatedAsyncioTestCase):
         i.response.edit_message = AsyncMock()
         await view.next.callback(i)
         self.assertEqual(len(view.embed().fields), 9)
+        self.assertNotIn("n=", view.embed().fields[-1].value)
         await view.prev.callback(i)
         self.assertEqual(view.page, 0)
         self.assertFalse(stats.achieved(None, "SSS+"))

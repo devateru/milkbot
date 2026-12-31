@@ -15,54 +15,29 @@ import interactions as ui
 def distribution_embed(result, page):
     title = "달성률 분포" + (f" · @{result.handle}" if result.handle else "")
     embed = discord.Embed(title=title, description=result.header, color=0xFA957E)
-    for song, s, ratio, checked, _, _ in result.rows[page * 10 : page * 10 + 10]:
+    for song, s, ratio, checked, sample, _ in result.rows[page * 10 : page * 10 + 10]:
         n = round((ratio or 0) * 12 / 100)
         bar = "█" * n + "░" * (12 - n)
-        title = discord.utils.escape_markdown(song["title"])[:170]
+        # Discord renders masked links in field values, not field names.
+        title = discord.utils.escape_markdown(song["title"][:170], ignore_links=False)
+        title = title.replace("[", r"\[").replace("]", r"\]")
+        chart_id = s.get("chartId")
+        if type(chart_id) is int and chart_id > 0:
+            title = f"[{title}]({maishift.BASE}/songs/{chart_id})"
+        chart, level = stats.chart_label(s).rsplit(" ", 1)
+        label = ("☑ " if checked else "") + title + " · " + chart
+        count = f" (n={sample:,})" if sample is not None else ""
         embed.add_field(
-            name=("☑ " if checked else "") + title + " · " + stats.chart_label(s),
-            value=f"`{bar}`  **{stats.ratio_label(ratio)}**",
+            name="\u200b",
+            value=f"**{label}**\n`{level:>4} {bar}`  **{stats.ratio_label(ratio)}**{count}",
             inline=False,
         )
     pages = (len(result.rows) + 9) // 10
     embed.set_footer(
-        text=f"{page + 1} / {pages}  ·  전체 평균 졸업률 {stats.ratio_label(result.average)}\n{maishift.NOTICE}"
-        + ("\n" + result.note if result.note else "")
+        text=f"{page + 1} / {pages}  ·  전체 평균 졸업률 {stats.ratio_label(result.average)}\n{result.source}"
+        + ("\n" + result.note if result.note == stats.SINGLE else "")
     )
     return embed
-
-
-async def images(interaction, result, offset=0, *, top15=False, private=False, size=None):
-    await ui.start(interaction, public=not private)
-    end = min(len(result.rows), 15) if top15 else len(result.rows)
-    limit = getattr(interaction, "filesize_limit", 8 << 20)
-    size = size or min(end, art.row_limit(result.header))
-    files = []
-    first = offset
-    while offset < end and len(files) < 5:
-        raw, n = await asyncio.to_thread(art.list_page, result, offset, limit, top15=top15, size=size)
-        if n < min(end - offset, size):
-            if first:
-                raise ui.Problem("이미지 크기 제한이 바뀌었습니다. 전체 이미지를 다시 요청하세요.")
-            if files:
-                offset = first
-                files.clear()
-            size = n
-            continue
-        files.append(discord.File(BytesIO(raw), filename=f"list-{offset + 1}-{offset + n}.png"))
-        offset += n
-    view = ui.View(timeout=600)
-    if offset < end:
-        button = discord.ui.Button(label=f"이미지 계속 받기 ({offset + 1}번부터)")
-
-        async def more(i):
-            if private and i.user.id != interaction.user.id:
-                return await i.response.send_message("본인만 열 수 있습니다.", ephemeral=True)
-            await images(i, result, offset, top15=top15, private=private, size=size)
-
-        button.callback = more
-        view.add_item(button)
-    await interaction.edit_original_response(attachments=files, view=view)
 
 
 class Pages(ui.View):
@@ -72,10 +47,28 @@ class Pages(ui.View):
         self.uid = uid
         self.private = private
         self.page = 0
-        self.prev.disabled = True
-        self.next.disabled = len(result.rows) <= 10
+        self.png = None
+        self.clear_items()
+        self.add_item(self.full)
+
+    async def image(self, i):
+        if self.png is None:
+            limit = getattr(i, "filesize_limit", None)
+            if not isinstance(limit, int):
+                limit = 8 << 20
+            raw, count = await asyncio.to_thread(art.list_page, self.result, 0, limit, top15=True)
+            if count != min(15, len(self.result.rows)):
+                raise ValueError("상위 15개 이미지를 한 장에 담을 수 없습니다.")
+            self.png = raw
+        self.clear_items()
+        self.add_item(self.full)
+        return discord.File(BytesIO(self.png), filename="top15.png")
 
     def embed(self):
+        self.clear_items()
+        self.add_item(self.prev)
+        self.add_item(self.next)
+        self.add_item(self.top)
         self.prev.disabled = self.page == 0
         self.next.disabled = (self.page + 1) * 10 >= len(self.result.rows)
         return distribution_embed(self.result, self.page)
@@ -98,13 +91,15 @@ class Pages(ui.View):
         self.page = min((len(self.result.rows) - 1) // 10, self.page + 1)
         await i.response.edit_message(embed=self.embed(), view=self)
 
-    @discord.ui.button(label="상위 15개 이미지", style=discord.ButtonStyle.primary, row=1)
+    @discord.ui.button(label="상위 15개 이미지", style=discord.ButtonStyle.primary)
     async def top(self, i, b):
-        await images(i, self.result, top15=True, private=self.private)
+        await i.response.defer(thinking=False)
+        file = await self.image(i)
+        await i.edit_original_response(embed=None, attachments=[file], view=self)
 
-    @discord.ui.button(label="전체 이미지", style=discord.ButtonStyle.primary, row=1)
+    @discord.ui.button(label="전체 보기", style=discord.ButtonStyle.primary)
     async def full(self, i, b):
-        await images(i, self.result, private=self.private)
+        await i.response.edit_message(attachments=[], embed=self.embed(), view=self)
 
 
 async def distribute(i, index, *values, user=None, handle="", include_updated=False, personal_defaults=False):
@@ -129,9 +124,16 @@ async def distribute(i, index, *values, user=None, handle="", include_updated=Fa
             stats.query, index.songs, data, options, preset=auto, include_updated=include_updated
         )
         view = Pages(result, i.user.id, private)
+        try:
+            file = await view.image(i)
+        except (ValueError, OSError):
+            # Keep the list accessible if a single image exceeds the upload or render budget.
+            if private:
+                return await ui.private_reply(i, None, embed=view.embed(), view=view)
+            return await i.edit_original_response(embed=view.embed(), view=view)
         if private:
-            return await ui.private_reply(i, None, embed=view.embed(), view=view)
-        await i.edit_original_response(embed=view.embed(), view=view)
+            return await ui.private_reply(i, None, file=file, view=view)
+        await i.edit_original_response(attachments=[file], view=view)
     except ui.Problem as e:
         await ui.failure(i, e)
     except ValueError as e:

@@ -191,9 +191,32 @@ class Reports(unittest.IsolatedAsyncioTestCase):
         i.delete_original_response.assert_not_called()
         i.followup.send.assert_not_called()
 
+    async def test_large_distribution_falls_back_to_linked_list(self):
+        i = interaction()
+        rows = [(SONG, dict(SHEET, chartId=n), 50, False, 10, 10) for n in range(1, 1002)]
+        result = stats.Result("wide", "", rows)
+        with (
+            patch("distribution.query", return_value=result),
+            patch("maimai_image.list_page", return_value=(b"partial", 7)) as render,
+        ):
+            await maimai_ui.distribute(i, Mock(), "14.1~14.2", "15500", "15750", "SSS+", "new")
+        render.assert_called_once_with(result, 0, 8 << 20, top15=True)
+        payload = i.edit_original_response.call_args.kwargs
+        self.assertNotIn("attachments", payload)
+        self.assertIn("1 / 101", payload["embed"].footer.text)
+        view = payload["view"]
+        view.page = 99
+        await view.next.callback(i)
+        last = i.response.edit_message.call_args.kwargs["embed"]
+        self.assertEqual(len(last.fields), 1)
+        self.assertIn(f"[Title]({api.BASE}/songs/1001)", last.fields[0].value)
+        self.assertIn("14.1 ██████░░░░░░", last.fields[0].value)
+        self.assertIn("50.00%** (n=10)", last.fields[0].value)
+        i.followup.send.assert_not_called()
+
     async def test_private_distribution_never_edits_public_embed(self):
         i = interaction()
-        result = Mock(rows=[], header="private", handle="hidden", average=0, note="")
+        result = stats.Result("private", "", [(SONG, SHEET, 50, False, 10, 10)], "hidden")
         with (
             patch("maishift.shareable_player", return_value=({"version": 26}, True)),
             patch("maishift.current_index", return_value=Mock()),
@@ -203,6 +226,7 @@ class Reports(unittest.IsolatedAsyncioTestCase):
             await maimai_ui.distribute(i, Mock())
         i.edit_original_response.assert_awaited_once_with(content="실행자에게만 보이는 응답입니다.", embed=None, view=None)
         self.assertTrue(i.followup.send.call_args.kwargs["ephemeral"])
+        self.assertEqual(i.followup.send.call_args.kwargs["file"].filename, "top15.png")
         self.assertTrue(i.followup.send.call_args.kwargs["view"].private)
 
 
